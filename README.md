@@ -3,6 +3,11 @@
 **Tu harness agéntico ligero y completamente transparente** para Windows, macOS y Linux (aplicación de escritorio nativa, servidor HTTP y CLI).
 
 > Si ya ejecutas modelos localmente con [OmniLLm](https://github.com/cobraneeo/OmniLLm), OmniLLm ya integra MicroHarness de serie sin descargas adicionales, y desde esta versión independiente también puedes conectarte a OmniLLm con un clic o usar cualquier otro proveedor local o en la nube.
+>
+> 🌐 **Desarrollado por [CBRIAN](https://cbrian.es)** — Consultoría de IA, automatización y despliegue de agentes privados para empresas:
+> - 🛠️ Página oficial de herramientas: [cbrian.es/#herramientas](https://cbrian.es/#herramientas)
+> - 📝 Guía técnica en el blog: [MicroHarness: Agentes de IA ligeros, 100% transparentes y compatibles con MCP](https://blog.cbrian.es/microharness-harness-agentico-ligero-transparente-mcp.html)
+> - 🖥️ Orquestador local recomendado: [OmniLLm](https://github.com/cobraneeo/OmniLLm) ([guía en el blog](https://blog.cbrian.es/omnillm-orquestador-multimotor-llm-local-open-source.html))
 
 ---
 
@@ -60,3 +65,12 @@ python -m micro_harness --serve --port 8787
   ```
 - **macOS (`.dmg`):** `bash packaging/macos/build_micro_harness_dmg.sh`
 - **Linux (`.tar.gz`, `.deb`, `.AppImage`):** `bash packaging/linux/build_micro_harness_linux.sh`
+
+---
+
+## Más información y soporte empresarial (CBRIAN)
+
+- **Web oficial:** [cbrian.es](https://cbrian.es)
+- **Sección de Herramientas Open Source:** [cbrian.es/#herramientas](https://cbrian.es/#herramientas)
+- **Artículo técnico en el blog:** [MicroHarness en blog.cbrian.es](https://blog.cbrian.es/microharness-harness-agentico-ligero-transparente-mcp.html)
+- **Implantación privada y agentes MCP a medida:** [cbrian.es/#contacto](https://cbrian.es/#contacto)
