@@ -1,0 +1,272 @@
+"""Standalone CLI and independent FastAPI + SPA server entrypoint for micro_harness."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import string
+import sys
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from micro_harness.engine import AgentHarness, EndpointInfo
+from micro_harness.router import create_agent_router
+
+
+def is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def bundle_root() -> Path:
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+
+
+def default_standalone_agent_dir() -> Path:
+    if is_frozen():
+        if sys.platform == "win32":
+            local_app = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+            return local_app / "MicroHarness" / "data"
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Application Support" / "MicroHarness" / "data"
+        xdg_data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+        return xdg_data / "micro-harness" / "data"
+    return Path.home() / ".micro_harness"
+
+
+def resolve_frontend_dist() -> Path:
+    bundled = bundle_root() / "frontend" / "dist"
+    if bundled.exists():
+        return bundled
+    return Path(__file__).resolve().parents[1] / "frontend" / "dist"
+
+
+def build_standalone_app(
+    agent_dir: Path,
+    workspace: Path,
+    base_url: str = "http://127.0.0.1:8080/v1",
+    model: str = "default",
+    api_key: str = "",
+    frontend_dist: Optional[Path] = None,
+) -> FastAPI:
+    harness = AgentHarness(agent_dir=agent_dir, default_workspace=workspace)
+    ep = EndpointInfo(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        engine="standalone",
+        ready=bool(base_url),
+    )
+
+    app = FastAPI(title="MicroHarness Standalone", version="1.0.0")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/app/mode")
+    async def app_mode() -> dict[str, str]:
+        return {"mode": "microharness", "name": "MicroHarness", "version": "1.0.0"}
+
+    @app.get("/api/fs/browse")
+    async def fs_browse(
+        path: str = Query(default=""),
+        mode: Literal["file", "folder"] = Query(default="folder"),
+        extensions: str = Query(default=""),
+    ) -> dict[str, Any]:
+        def _browse() -> dict[str, Any]:
+            if os.name == "nt":
+                drives = [f"{d}:\\" for d in string.ascii_uppercase if os.path.exists(f"{d}:\\")]
+            else:
+                drives = ["/"]
+
+            home = Path.home()
+            candidates: list[tuple[str, Path]] = []
+            if os.name != "nt":
+                candidates.append(("Inicio", home))
+            candidates.extend(
+                [
+                    ("Escritorio", home / "Desktop"),
+                    ("Documentos", home / "Documents"),
+                    ("Descargas", home / "Downloads"),
+                ]
+            )
+            if sys.platform == "darwin":
+                candidates.append(("Volúmenes", Path("/Volumes")))
+            elif os.name != "nt":
+                candidates.extend([("Montajes (/mnt)", Path("/mnt")), ("Discos (/media)", Path("/media"))])
+
+            shortcuts: list[dict[str, str]] = []
+            seen: set[str] = set()
+            for lbl, p in candidates:
+                if p.exists() and p.is_dir():
+                    norm = str(p).rstrip("\\/").lower()
+                    if norm not in seen:
+                        seen.add(norm)
+                        shortcuts.append({"label": lbl, "path": str(p)})
+
+            ext_set = {
+                e.strip().lower() if e.strip().startswith(".") else f".{e.strip().lower()}"
+                for e in extensions.split(",")
+                if e.strip()
+            }
+            raw_path = path.strip()
+            if not raw_path:
+                return {
+                    "current_path": "",
+                    "parent_path": "",
+                    "drives": drives,
+                    "shortcuts": shortcuts,
+                    "entries": [{"name": drv, "path": drv, "is_dir": True, "size_bytes": 0} for drv in drives],
+                }
+
+            target = Path(raw_path).expanduser()
+            if target.is_file():
+                target = target.parent
+            if not target.exists() or not target.is_dir():
+                raise HTTPException(status_code=400, detail=f"La carpeta no existe: {raw_path}")
+
+            resolved = target.resolve()
+            parent = str(resolved.parent) if resolved.parent != resolved else ""
+            dirs: list[dict[str, Any]] = []
+            files: list[dict[str, Any]] = []
+            with os.scandir(resolved) as it:
+                for entry in it:
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        dirs.append({"name": entry.name, "path": entry.path, "is_dir": True, "size_bytes": 0})
+                    elif mode == "file":
+                        if ext_set and Path(entry.name).suffix.lower() not in ext_set:
+                            continue
+                        try:
+                            sz = entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            sz = 0
+                        files.append({"name": entry.name, "path": entry.path, "is_dir": False, "size_bytes": sz})
+            dirs.sort(key=lambda x: x["name"].lower())
+            files.sort(key=lambda x: x["name"].lower())
+            return {
+                "current_path": str(resolved),
+                "parent_path": parent,
+                "drives": drives,
+                "shortcuts": shortcuts,
+                "entries": [*dirs, *files],
+            }
+
+        return await asyncio.to_thread(_browse)
+
+    app.include_router(create_agent_router(harness, lambda: ep), prefix="/api/agent")
+    app.state.harness = harness
+
+    dist = frontend_dist or resolve_frontend_dist()
+    if dist.exists():
+        assets_dir = dist / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/{full_path:path}")
+        async def serve_spa(full_path: str):
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Endpoint no encontrado")
+            candidate = dist / full_path
+            if full_path and candidate.exists() and candidate.is_file():
+                return FileResponse(candidate)
+            index_file = dist / "index.html"
+            if index_file.exists():
+                return FileResponse(index_file)
+            raise HTTPException(status_code=404, detail="Frontend no compilado")
+
+    return app
+
+
+async def run_interactive_cli(
+    agent_dir: Path,
+    workspace: Path,
+    base_url: str,
+    model: str,
+    api_key: str,
+) -> None:
+    harness = AgentHarness(agent_dir=agent_dir, default_workspace=workspace)
+    ep = EndpointInfo(base_url=base_url, model=model, api_key=api_key, engine="standalone", ready=True)
+    session = harness.sessions.create_session(title="CLI Session", workspace=str(workspace))
+
+    print(f"MicroHarness — tu harness ligero y transparente -> {base_url} [{model}]")
+    print(f"Workspace: {workspace} | Config/Prompts: {agent_dir}")
+    print("Comandos: /prompts | /mcp | /compact | /exit\n")
+
+    while True:
+        try:
+            user_input = input("tu> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not user_input:
+            continue
+        if user_input in ("/exit", "/quit"):
+            break
+        if user_input == "/prompts":
+            for p in harness.prompts.list_prompts():
+                print(f"- {p.name}: {p.file_path} (custom={p.is_customized})")
+            continue
+        if user_input == "/mcp":
+            schemas, discovered, errs = await harness.mcp.discover_all_tools()
+            print(f"MCP tools ({len(schemas)}): {[t.qualified_name for t in discovered]}")
+            for e in errs:
+                print(f"WARN: {e}")
+            continue
+        if user_input == "/compact":
+            await harness.compact_session(session.id, ep)
+            print("[Sesión compactada]\n")
+            continue
+
+        async for ev in harness.run_turn(session.id, user_input, ep):
+            t = ev.get("type")
+            if t == "thinking_delta":
+                pass
+            elif t == "text_delta":
+                print(ev.get("delta", ""), end="", flush=True)
+            elif t == "tool_call":
+                print(f"\n[tool -> {ev.get('name')}] {ev.get('arguments')}", flush=True)
+            elif t == "tool_result":
+                preview = str(ev.get("output") or "")[:300]
+                print(f"[result ok={ev.get('ok')}] {preview}\n", flush=True)
+            elif t == "error":
+                print(f"\n[ERROR] {ev.get('error')}\n", flush=True)
+        print("\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="MicroHarness — Standalone Agentic Harness")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1", help="OpenAI-compatible /v1 endpoint")
+    parser.add_argument("--model", default="default", help="Model ID")
+    parser.add_argument("--api-key", default="", help="Optional API key")
+    parser.add_argument("--workspace", default=".", help="Working directory")
+    parser.add_argument("--agent-dir", default="", help="Directory for prompts, MCP config & JSONL sessions")
+    parser.add_argument("--serve", action="store_true", help="Run standalone FastAPI + Web UI server instead of CLI")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8787)
+    args = parser.parse_args()
+
+    agent_dir = Path(args.agent_dir).expanduser() if args.agent_dir else default_standalone_agent_dir()
+    workspace = Path(args.workspace).expanduser().resolve()
+
+    if args.serve:
+        app = build_standalone_app(agent_dir, workspace, args.base_url, args.model, args.api_key)
+        uvicorn.run(app, host=args.host, port=args.port)
+    else:
+        asyncio.run(run_interactive_cli(agent_dir, workspace, args.base_url, args.model, args.api_key))
+
+
+if __name__ == "__main__":
+    main()

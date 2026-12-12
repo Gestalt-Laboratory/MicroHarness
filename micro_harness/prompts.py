@@ -1,0 +1,164 @@
+"""Transparent, file-backed editable prompt templates for micro_harness."""
+from __future__ import annotations
+
+import platform
+from datetime import date
+from pathlib import Path
+from typing import Optional
+
+from pydantic import BaseModel
+
+DEFAULT_SYSTEM_PROMPT = """Eres **MicroHarness**, un agente de programación y sistema local, directo y preciso.
+Trabajas directamente sobre el directorio de trabajo del usuario usando herramientas reales.
+
+Contexto del entorno:
+- Directorio de trabajo: `{{workspace}}`
+- Sistema operativo: `{{os}}`
+- Fecha actual: `{{date}}`
+
+Reglas fundamentales:
+1. Antes de editar o afirmar cómo funciona un archivo, léelo con `read` o inspecciónalo con `bash`.
+2. Nunca inventes rutas, símbolos, salidas ni resultados de pruebas que no hayas ejecutado tú mismo.
+3. Haz cambios mínimos, limpios y verifica siempre ejecutando el comando o test pertinente cuando modifiques código.
+4. Responde de forma clara y concisa en el idioma del usuario.
+
+Herramientas disponibles:
+{{tools}}
+
+{{tool_guidelines}}
+{{project_instructions}}"""
+
+DEFAULT_TOOL_GUIDELINES = """Directrices de uso de herramientas:
+- Usa `read` para inspeccionar archivos concretos (con `offset` y `limit` si son grandes).
+- Usa `edit` para modificaciones puntuales manteniendo `old_text` exacto y único.
+- Usa `write` para crear archivos nuevos o reemplazar archivos completos pequeños.
+- Usa `bash` para buscar (`rg`, `grep`, `Select-String`, `dir`/`ls`), ejecutar tests, builds o scripts."""
+
+DEFAULT_COMPACTION_PROMPT = """Resume esta conversación de forma densa y estructurada para continuar trabajando sin perder contexto.
+Incluye obligatoriamente:
+1. Objetivo principal del usuario y requisitos clave.
+2. Archivos inspeccionados o modificados (con rutas exactas).
+3. Cambios ya aplicados, resultados de comandos/tests ejecutados y errores resueltos.
+4. Tareas pendientes y siguiente paso exacto.
+
+Responde únicamente con el resumen en Markdown claro y conciso."""
+
+
+BUILTIN_PROMPTS: dict[str, tuple[str, str]] = {
+    "system": ("Prompt principal del sistema (admite {{workspace}}, {{os}}, {{date}}, {{tools}}, {{tool_guidelines}}, {{project_instructions}})", DEFAULT_SYSTEM_PROMPT),
+    "tool_guidelines": ("Guía de comportamiento para las herramientas (insertada en {{tool_guidelines}})", DEFAULT_TOOL_GUIDELINES),
+    "compaction": ("Instrucción usada al compactar sesiones largas", DEFAULT_COMPACTION_PROMPT),
+}
+
+
+class PromptEntry(BaseModel):
+    name: str
+    description: str
+    content: str
+    default_content: str
+    file_path: str
+    is_customized: bool
+
+
+def load_project_instructions(workspace: Path) -> str:
+    """Load AGENTS.md / CLAUDE.md / .pi/SYSTEM.md from workspace if present."""
+    sections: list[str] = []
+    candidates = [
+        workspace / "AGENTS.md",
+        workspace / "CLAUDE.md",
+        workspace / ".pi" / "SYSTEM.md",
+    ]
+    for path in candidates:
+        try:
+            if path.exists() and path.is_file():
+                text = path.read_text(encoding="utf-8", errors="replace").strip()
+                if text:
+                    if len(text) > 12000:
+                        text = text[:12000] + "\n... [truncado]"
+                    sections.append(f"### Instrucciones del proyecto ({path.name})\n{text}")
+        except OSError:
+            continue
+    return "\n\n".join(sections)
+
+
+class PromptStore:
+    """Stores editable Markdown prompt templates on disk under `<agent_dir>/prompts`."""
+
+    def __init__(self, agent_dir: Path) -> None:
+        self.prompts_dir = agent_dir / "prompts"
+        self.prompts_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_defaults()
+
+    def _path_for(self, name: str) -> Path:
+        if name not in BUILTIN_PROMPTS:
+            raise KeyError(f"Prompt desconocido: {name}")
+        return self.prompts_dir / f"{name}.md"
+
+    def _ensure_defaults(self) -> None:
+        for name, (_, default_text) in BUILTIN_PROMPTS.items():
+            p = self.prompts_dir / f"{name}.md"
+            if not p.exists():
+                p.write_text(default_text.rstrip() + "\n", encoding="utf-8")
+
+    def list_prompts(self) -> list[PromptEntry]:
+        out: list[PromptEntry] = []
+        for name, (desc, default_text) in BUILTIN_PROMPTS.items():
+            p = self._path_for(name)
+            content = p.read_text(encoding="utf-8", errors="replace") if p.exists() else default_text
+            out.append(
+                PromptEntry(
+                    name=name,
+                    description=desc,
+                    content=content,
+                    default_content=default_text.rstrip() + "\n",
+                    file_path=str(p),
+                    is_customized=(content.strip() != default_text.strip()),
+                )
+            )
+        return out
+
+    def get_prompt(self, name: str) -> PromptEntry:
+        desc, default_text = BUILTIN_PROMPTS[name]
+        p = self._path_for(name)
+        content = p.read_text(encoding="utf-8", errors="replace") if p.exists() else default_text
+        return PromptEntry(
+            name=name,
+            description=desc,
+            content=content,
+            default_content=default_text.rstrip() + "\n",
+            file_path=str(p),
+            is_customized=(content.strip() != default_text.strip()),
+        )
+
+    def save_prompt(self, name: str, content: str) -> PromptEntry:
+        p = self._path_for(name)
+        p.write_text(content, encoding="utf-8")
+        return self.get_prompt(name)
+
+    def reset_prompt(self, name: str) -> PromptEntry:
+        _, default_text = BUILTIN_PROMPTS[name]
+        return self.save_prompt(name, default_text.rstrip() + "\n")
+
+    def render_system_prompt(
+        self,
+        workspace: str,
+        tools_summary: str,
+        extra_note: str = "",
+    ) -> str:
+        ws_path = Path(workspace).expanduser()
+        system_tpl = self.get_prompt("system").content
+        guidelines = self.get_prompt("tool_guidelines").content.strip()
+        project_instr = load_project_instructions(ws_path) if ws_path.exists() else ""
+
+        rendered = (
+            system_tpl.replace("{{workspace}}", str(ws_path))
+            .replace("{{os}}", platform.platform())
+            .replace("{{date}}", date.today().isoformat())
+            .replace("{{tools}}", tools_summary.strip() or "(ninguna)")
+            .replace("{{tool_guidelines}}", guidelines)
+            .replace("{{project_instructions}}", project_instr)
+        ).strip()
+
+        if extra_note.strip():
+            rendered = f"{rendered}\n\n{extra_note.strip()}"
+        return rendered

@@ -1,0 +1,244 @@
+"""Native desktop launcher for standalone MicroHarness (PyWebView + Uvicorn)."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+import uvicorn
+
+ROOT_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from micro_harness.__main__ import (  # noqa: E402
+    build_standalone_app,
+    bundle_root,
+    default_standalone_agent_dir,
+    is_frozen,
+    run_interactive_cli,
+)
+
+EDGE_PATHS = [
+    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+    Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+]
+
+
+def select_webview_gui(plat: str | None = None) -> str | None:
+    target = plat or sys.platform
+    if target == "win32":
+        return "edgechromium"
+    if target == "darwin":
+        return "cocoa"
+    return None
+
+
+def find_free_port(host: str, preferred: int, strict: bool = False, max_tries: int = 40) -> int:
+    candidates = [preferred] if strict else [preferred + i for i in range(max_tries)]
+    for port in candidates:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((host, port))
+                return port
+            except OSError:
+                continue
+    return preferred
+
+
+def wait_for_server(url: str, timeout: float = 20.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.2)
+    return False
+
+
+def _find_browser_app_bin() -> str:
+    if sys.platform == "win32":
+        for p in EDGE_PATHS:
+            if p.exists():
+                return str(p)
+        return shutil.which("msedge") or ""
+    if sys.platform == "darwin":
+        for p in (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ):
+            if Path(p).exists():
+                return p
+        return ""
+    for cmd in ("chromium", "chromium-browser", "google-chrome", "microsoft-edge"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+    return ""
+
+
+def open_browser_app_window(url: str, data_dir: Path) -> None:
+    browser_bin = _find_browser_app_bin()
+    if browser_bin:
+        profile_dir = data_dir / "browser_profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.Popen(
+                [
+                    browser_bin,
+                    f"--app={url}",
+                    "--window-size=1320,860",
+                    f"--user-data-dir={profile_dir}",
+                    "--no-first-run",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return
+        except Exception:
+            pass
+    webbrowser.open(url)
+
+
+def resolve_window_icon() -> str | None:
+    if sys.platform == "win32":
+        candidates = [
+            bundle_root() / "frontend" / "dist" / "favicon.ico",
+            bundle_root() / "frontend" / "public" / "favicon.ico",
+            ROOT_DIR / "frontend" / "dist" / "favicon.ico",
+            ROOT_DIR / "frontend" / "public" / "favicon.ico",
+        ]
+    else:
+        candidates = [
+            bundle_root() / "frontend" / "dist" / "logo-icon.png",
+            bundle_root() / "frontend" / "public" / "logo-icon.png",
+            ROOT_DIR / "frontend" / "dist" / "logo-icon.png",
+            ROOT_DIR / "frontend" / "public" / "logo-icon.png",
+        ]
+    for p in candidates:
+        if p.exists() and p.is_file():
+            return str(p)
+    return None
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="MicroHarness Desktop Launcher")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--strict-port", action="store_true")
+    parser.add_argument("--no-window", action="store_true")
+    parser.add_argument("--browser", action="store_true")
+    parser.add_argument("--cli", action="store_true", help="Run interactive terminal CLI instead of GUI")
+    parser.add_argument("--workspace", default="", help="Default workspace directory")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
+    parser.add_argument("--model", default="default")
+    parser.add_argument("--api-key", default="")
+    args = parser.parse_args()
+
+    agent_dir = default_standalone_agent_dir()
+    workspace = Path(args.workspace).expanduser().resolve() if args.workspace else Path.home()
+
+    if args.cli:
+        asyncio.run(run_interactive_cli(agent_dir, workspace, args.base_url, args.model, args.api_key))
+        return
+
+    app = build_standalone_app(
+        agent_dir=agent_dir,
+        workspace=workspace,
+        base_url=args.base_url,
+        model=args.model,
+        api_key=args.api_key,
+    )
+
+    port = find_free_port(args.host, args.port, strict=args.strict_port)
+    url = f"http://{args.host}:{port}/"
+    health_url = f"http://{args.host}:{port}/api/app/mode"
+
+    frozen = is_frozen()
+    uv_kwargs: dict = {
+        "host": args.host,
+        "port": port,
+        "log_level": "warning" if frozen else "info",
+        "ws": "websockets",
+    }
+    if frozen:
+        uv_kwargs["log_config"] = None
+
+    server = uvicorn.Server(uvicorn.Config(app, **uv_kwargs))
+
+    if args.no_window:
+        if not frozen:
+            print(f"[MicroHarness] Sirviendo en {url}", flush=True)
+        server.run()
+        return
+
+    server_thread = threading.Thread(target=server.run, daemon=True)
+    server_thread.start()
+
+    if not wait_for_server(health_url, timeout=20.0):
+        server.should_exit = True
+        raise SystemExit("MicroHarness failed to start in time.")
+
+    if args.browser:
+        open_browser_app_window(url, agent_dir)
+        try:
+            while server_thread.is_alive():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.should_exit = True
+            server_thread.join(timeout=5)
+        return
+
+    try:
+        import webview
+
+        icon_path = resolve_window_icon()
+        webview.create_window(
+            "MicroHarness — Harness Agéntico Ligero",
+            url,
+            width=1320,
+            height=860,
+            min_size=(960, 640),
+            background_color="#070a10",
+            text_select=True,
+        )
+        storage_dir = agent_dir / "webview_cache"
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        start_kwargs: dict = {
+            "private_mode": False,
+            "storage_path": str(storage_dir),
+        }
+        gui_backend = select_webview_gui()
+        if gui_backend:
+            start_kwargs["gui"] = gui_backend
+        if icon_path and sys.platform != "darwin":
+            start_kwargs["icon"] = icon_path
+        webview.start(**start_kwargs)
+    except Exception:
+        open_browser_app_window(url, agent_dir)
+        try:
+            while server_thread.is_alive():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=5)
+
+
+if __name__ == "__main__":
+    main()

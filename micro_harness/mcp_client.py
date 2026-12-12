@@ -1,0 +1,391 @@
+"""Lightweight pure-Python MCP client (stdio + HTTP JSON-RPC 2.0)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import httpx
+from pydantic import BaseModel, Field
+
+
+class MCPServerConfig(BaseModel):
+    name: str
+    transport: Literal["stdio", "http"] = "stdio"
+    enabled: bool = True
+    command: str = ""
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    url: str = ""
+    headers: dict[str, str] = Field(default_factory=dict)
+    timeout_s: float = 20.0
+
+
+class DiscoveredMCPTool(BaseModel):
+    qualified_name: str
+    server_name: str
+    tool_name: str
+    description: str = ""
+    input_schema: dict[str, Any] = Field(default_factory=lambda: {"type": "object", "properties": {}})
+
+
+def _sanitize_ident(raw: str) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw.strip()).strip("_")
+    return clean or "tool"
+
+
+def _read_jsonrpc_message(stdout_pipe: Any, expected_id: int) -> dict[str, Any]:
+    """Read lines from MCP stdio pipe until JSON-RPC response with expected_id arrives."""
+    while True:
+        raw_line = stdout_pipe.readline()
+        if not raw_line:
+            raise RuntimeError("El servidor MCP cerró stdout antes de responder.")
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+
+        # Handle optional LSP-style Content-Length framing
+        if line.lower().startswith("content-length:"):
+            try:
+                length = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                continue
+            while True:
+                hdr = stdout_pipe.readline()
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+            body = stdout_pipe.read(length).decode("utf-8", errors="replace")
+            try:
+                msg = json.loads(body)
+            except json.JSONDecodeError:
+                continue
+        else:
+            if not line.startswith("{"):
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+        if isinstance(msg, dict) and msg.get("id") == expected_id:
+            return msg
+
+
+def _stdio_exchange_sync(
+    server: MCPServerConfig,
+    method: str,
+    params: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    cmd = (server.command or "").strip()
+    if not cmd:
+        raise ValueError(f"Servidor MCP `{server.name}` sin comando configurado.")
+
+    resolved_cmd = shutil.which(cmd) or cmd
+    argv = [resolved_cmd, *(server.args or [])]
+    env = os.environ.copy()
+    env.update(server.env or {})
+
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    proc = subprocess.Popen(argv, **popen_kwargs)
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+
+    def send(payload: dict[str, Any]) -> None:
+        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        proc.stdin.write(data)
+        proc.stdin.flush()
+
+    try:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "micro-harness", "version": "1.0.0"},
+                },
+            }
+        )
+        init_resp = _read_jsonrpc_message(proc.stdout, 1)
+        if "error" in init_resp:
+            raise RuntimeError(f"MCP initialize error: {init_resp['error']}")
+
+        send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        req: dict[str, Any] = {"jsonrpc": "2.0", "id": 2, "method": method}
+        if params is not None:
+            req["params"] = params
+        send(req)
+
+        resp = _read_jsonrpc_message(proc.stdout, 2)
+        if "error" in resp:
+            raise RuntimeError(f"MCP `{method}` error: {resp['error']}")
+        return resp.get("result") or {}
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+async def _http_exchange(
+    server: MCPServerConfig,
+    method: str,
+    params: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    url = (server.url or "").strip()
+    if not url:
+        raise ValueError(f"Servidor MCP `{server.name}` sin URL configurada.")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        **(server.headers or {}),
+    }
+
+    async with httpx.AsyncClient(timeout=server.timeout_s) as client:
+        # Best-effort initialize for stateful Streamable HTTP MCP servers
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "micro-harness", "version": "1.0.0"},
+            },
+        }
+        try:
+            init_r = await client.post(url, json=init_payload, headers=headers)
+            sid = init_r.headers.get("Mcp-Session-Id") or init_r.headers.get("mcp-session-id")
+            if sid:
+                headers["Mcp-Session-Id"] = sid
+        except Exception:
+            pass
+
+        req: dict[str, Any] = {"jsonrpc": "2.0", "id": 2, "method": method}
+        if params is not None:
+            req["params"] = params
+        r = await client.post(url, json=req, headers=headers)
+        r.raise_for_status()
+
+        ctype = r.headers.get("content-type", "").lower()
+        body_text = r.text
+        data: dict[str, Any] = {}
+        if "text/event-stream" in ctype:
+            for line in body_text.splitlines():
+                if line.startswith("data:"):
+                    chunk = line[5:].strip()
+                    if not chunk:
+                        continue
+                    try:
+                        parsed = json.loads(chunk)
+                        if isinstance(parsed, dict) and ("result" in parsed or "error" in parsed):
+                            data = parsed
+                    except json.JSONDecodeError:
+                        continue
+        else:
+            data = r.json()
+
+        if "error" in data:
+            raise RuntimeError(f"MCP `{method}` error: {data['error']}")
+        return data.get("result") or {}
+
+
+def _format_mcp_result(result: dict[str, Any]) -> tuple[bool, str]:
+    is_err = bool(result.get("isError", False))
+    content = result.get("content")
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text":
+                    parts.append(str(item.get("text") or ""))
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False))
+            else:
+                parts.append(str(item))
+        text = "\n".join(parts).strip()
+        return (not is_err), (text or json.dumps(result, ensure_ascii=False))
+    return (not is_err), json.dumps(result, ensure_ascii=False)
+
+
+class MCPManager:
+    """Manages configured MCP servers (`<agent_dir>/mcp_servers.json`) and tool calls."""
+
+    def __init__(self, agent_dir: Path) -> None:
+        self.config_file = agent_dir / "mcp_servers.json"
+        self._lock = threading.Lock()
+        self._servers = self._load()
+        self._tool_map: dict[str, tuple[str, str]] = {}
+
+    def _load(self) -> list[MCPServerConfig]:
+        if not self.config_file.exists():
+            self.config_file.write_text("[]\n", encoding="utf-8")
+            return []
+        try:
+            raw = json.loads(self.config_file.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return [MCPServerConfig.model_validate(item) for item in raw]
+            if isinstance(raw, dict) and isinstance(raw.get("mcpServers"), dict):
+                # Also accept Claude/Cursor style {"mcpServers": {...}}
+                out: list[MCPServerConfig] = []
+                for name, cfg in raw["mcpServers"].items():
+                    if isinstance(cfg, dict):
+                        out.append(
+                            MCPServerConfig.model_validate(
+                                {
+                                    "name": name,
+                                    "transport": "http" if cfg.get("url") else "stdio",
+                                    **cfg,
+                                }
+                            )
+                        )
+                return out
+        except Exception:
+            pass
+        return []
+
+    def list_servers(self) -> list[MCPServerConfig]:
+        with self._lock:
+            return [s.model_copy(deep=True) for s in self._servers]
+
+    def save_servers(self, servers: list[MCPServerConfig]) -> list[MCPServerConfig]:
+        cleaned: list[MCPServerConfig] = []
+        seen: set[str] = set()
+        for srv in servers:
+            key = srv.name.strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(srv.model_copy(update={"name": key}))
+        with self._lock:
+            self._servers = cleaned
+            self.config_file.write_text(
+                json.dumps([s.model_dump(mode="json") for s in cleaned], indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            return [s.model_copy(deep=True) for s in self._servers]
+
+    async def _rpc(
+        self,
+        server: MCPServerConfig,
+        method: str,
+        params: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        if server.transport == "http":
+            return await _http_exchange(server, method, params)
+        return await asyncio.wait_for(
+            asyncio.to_thread(_stdio_exchange_sync, server, method, params),
+            timeout=max(2.0, float(server.timeout_s or 20.0)),
+        )
+
+    async def list_server_tools(self, server: MCPServerConfig) -> list[DiscoveredMCPTool]:
+        res = await self._rpc(server, "tools/list", {})
+        raw_tools = res.get("tools") or []
+        out: list[DiscoveredMCPTool] = []
+        s_slug = _sanitize_ident(server.name)
+        for t in raw_tools:
+            if not isinstance(t, dict) or not t.get("name"):
+                continue
+            orig_name = str(t["name"])
+            qname = f"mcp__{s_slug}__{_sanitize_ident(orig_name)}"[:64]
+            schema = t.get("inputSchema") or t.get("input_schema") or {"type": "object", "properties": {}}
+            out.append(
+                DiscoveredMCPTool(
+                    qualified_name=qname,
+                    server_name=server.name,
+                    tool_name=orig_name,
+                    description=str(t.get("description") or f"MCP {server.name}: {orig_name}"),
+                    input_schema=schema,
+                )
+            )
+        return out
+
+    async def test_server(self, name: str) -> dict[str, Any]:
+        servers = {s.name: s for s in self.list_servers()}
+        srv = servers.get(name)
+        if srv is None:
+            raise KeyError(f"Servidor MCP no encontrado: {name}")
+        tools = await self.list_server_tools(srv)
+        return {
+            "name": srv.name,
+            "ok": True,
+            "tool_count": len(tools),
+            "tools": [t.model_dump(mode="json") for t in tools],
+        }
+
+    async def discover_all_tools(self) -> tuple[list[dict[str, Any]], list[DiscoveredMCPTool], list[str]]:
+        schemas: list[dict[str, Any]] = []
+        discovered: list[DiscoveredMCPTool] = []
+        errors: list[str] = []
+        new_map: dict[str, tuple[str, str]] = {}
+
+        for srv in self.list_servers():
+            if not srv.enabled:
+                continue
+            try:
+                tools = await self.list_server_tools(srv)
+                for t in tools:
+                    discovered.append(t)
+                    new_map[t.qualified_name] = (t.server_name, t.tool_name)
+                    schemas.append(
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": t.qualified_name,
+                                "description": f"[MCP:{t.server_name}] {t.description}",
+                                "parameters": t.input_schema,
+                            },
+                        }
+                    )
+            except Exception as exc:
+                errors.append(f"MCP `{srv.name}`: {exc}")
+
+        with self._lock:
+            self._tool_map = new_map
+        return schemas, discovered, errors
+
+    async def call_tool(self, qualified_name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+        with self._lock:
+            target = self._tool_map.get(qualified_name)
+        if target is None:
+            return False, f"Herramienta MCP no registrada: {qualified_name}"
+        server_name, orig_tool = target
+        servers = {s.name: s for s in self.list_servers()}
+        srv = servers.get(server_name)
+        if srv is None or not srv.enabled:
+            return False, f"Servidor MCP deshabilitado o no encontrado: {server_name}"
+
+        try:
+            res = await self._rpc(
+                srv,
+                "tools/call",
+                {"name": orig_tool, "arguments": arguments},
+            )
+            return _format_mcp_result(res)
+        except Exception as exc:
+            return False, f"Error llamando MCP `{server_name}.{orig_tool}`: {exc}"

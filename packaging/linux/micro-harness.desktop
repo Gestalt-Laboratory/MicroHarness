@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MicroHarness
+Comment=Lightweight & Transparent AI Agent Harness (Local + Cloud Providers & MCP)
+Exec=micro-harness
+Icon=micro-harness
+Terminal=false
+Categories=Development;Utility;
+Keywords=AI;Agent;MCP;OmniLLm;Ollama;Claude;Gemini;OpenAI;
+StartupWMClass=MicroHarness

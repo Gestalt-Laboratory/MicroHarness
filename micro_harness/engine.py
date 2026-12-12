@@ -1,0 +1,865 @@
+"""Core streaming OpenAI tool-calling agent loop for micro_harness."""
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, Literal, Optional
+
+import httpx
+from pydantic import BaseModel, Field
+
+from micro_harness.mcp_client import MCPManager
+from micro_harness.prompts import PromptStore
+from micro_harness.providers import ProviderUserConfig, get_provider_info
+from micro_harness.sessions import AgentSession, SessionStore
+from micro_harness.tools import CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
+
+
+@dataclass
+class EndpointInfo:
+    """Resolved OpenAI- or Anthropic-compatible inference endpoint for MicroHarness."""
+
+    base_url: str
+    model: str = "default"
+    api_key: str = ""
+    engine: str = ""
+    ready: bool = True
+    reason: str = ""
+    api_format: Literal["openai", "anthropic"] = "openai"
+    provider_id: str = "omnillm"
+    provider_name: str = "OmniLLm"
+    extra_headers: dict[str, str] = field(default_factory=dict)
+
+
+class AgentConfig(BaseModel):
+    """Minimal configurable harness options persisted in `<agent_dir>/config.json`."""
+
+    workspace_dir: str = ""
+    max_steps: int = 20
+    temperature: float = 0.3
+    max_tokens: int = 8192
+    enable_core_tools: bool = True
+    enable_mcp: bool = True
+    active_provider: str = "omnillm"
+    provider_configs: dict[str, ProviderUserConfig] = Field(default_factory=dict)
+    base_url_override: str = ""
+    model_override: str = ""
+    api_key_override: str = ""
+    extra_system_note: str = ""
+
+
+class AgentHarness:
+    """Self-contained lightweight agentic harness (MicroHarness)."""
+
+    def __init__(
+        self,
+        agent_dir: Path,
+        default_workspace: Optional[Path] = None,
+        on_progress: Optional[Callable[[float, Optional[float]], None]] = None,
+        on_complete: Optional[Callable[[int, int, float, Optional[float]], None]] = None,
+    ) -> None:
+        self.agent_dir = agent_dir
+        self.agent_dir.mkdir(parents=True, exist_ok=True)
+        self.config_file = self.agent_dir / "config.json"
+        self.default_workspace = str(default_workspace or Path.cwd())
+        self.prompts = PromptStore(self.agent_dir)
+        self.mcp = MCPManager(self.agent_dir)
+        self.sessions = SessionStore(self.agent_dir)
+        self._on_progress = on_progress
+        self._on_complete = on_complete
+        self._lock = threading.Lock()
+        self._config = self._load_config()
+        self._abort_events: dict[str, asyncio.Event] = {}
+
+    def _load_config(self) -> AgentConfig:
+        if self.config_file.exists():
+            try:
+                raw = json.loads(self.config_file.read_text(encoding="utf-8"))
+                cfg = AgentConfig.model_validate(raw)
+                if not cfg.workspace_dir:
+                    cfg.workspace_dir = self.default_workspace
+                return cfg
+            except Exception:
+                pass
+        cfg = AgentConfig(workspace_dir=self.default_workspace)
+        self.config_file.write_text(
+            json.dumps(cfg.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return cfg
+
+    def get_config(self) -> AgentConfig:
+        with self._lock:
+            return self._config.model_copy(deep=True)
+
+    def save_config(self, cfg: AgentConfig) -> AgentConfig:
+        if not cfg.workspace_dir.strip():
+            cfg.workspace_dir = self.default_workspace
+        cfg.max_steps = max(1, min(100, int(cfg.max_steps)))
+        cfg.max_tokens = max(256, min(262144, int(cfg.max_tokens)))
+        with self._lock:
+            self._config = cfg.model_copy(deep=True)
+            self.config_file.write_text(
+                json.dumps(self._config.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            return self._config.model_copy(deep=True)
+
+    def resolve_endpoint(self, base_endpoint: EndpointInfo) -> EndpointInfo:
+        cfg = self.get_config()
+        # Legacy manual override still honored if user fills base_url_override directly
+        if cfg.base_url_override.strip():
+            return EndpointInfo(
+                base_url=cfg.base_url_override.strip().rstrip("/"),
+                model=cfg.model_override.strip() or base_endpoint.model or "default",
+                api_key=cfg.api_key_override.strip() or base_endpoint.api_key,
+                engine="custom",
+                ready=True,
+                api_format=base_endpoint.api_format,
+                provider_id="custom",
+                provider_name="Endpoint personalizado",
+            )
+
+        pid = (cfg.active_provider or "omnillm").strip()
+        pinfo = get_provider_info(pid)
+        ucfg = cfg.provider_configs.get(pid) or ProviderUserConfig()
+
+        # When running inside OmniLLm and OmniLLm provider is selected with no custom URL override:
+        if pid == "omnillm" and not ucfg.base_url.strip() and base_endpoint.engine != "standalone":
+            if base_endpoint.ready and base_endpoint.base_url:
+                return EndpointInfo(
+                    base_url=base_endpoint.base_url.rstrip("/"),
+                    model=ucfg.model.strip() or cfg.model_override.strip() or base_endpoint.model or "default",
+                    api_key=ucfg.api_key.strip() or cfg.api_key_override.strip() or base_endpoint.api_key,
+                    engine=base_endpoint.engine or "omnillm",
+                    ready=True,
+                    api_format="openai",
+                    provider_id="omnillm",
+                    provider_name="OmniLLm",
+                )
+            return EndpointInfo(
+                base_url="",
+                model="default",
+                ready=False,
+                reason=base_endpoint.reason or "Inicia un modelo en OmniLLm o selecciona otro Servicio de IA en MicroHarness.",
+                provider_id="omnillm",
+                provider_name="OmniLLm",
+            )
+
+        # Standalone or explicit provider selection
+        resolved_url = (ucfg.base_url or (pinfo.default_base_url if pinfo else base_endpoint.base_url)).strip().rstrip("/")
+        resolved_key = (ucfg.api_key or cfg.api_key_override or base_endpoint.api_key or "").strip()
+        resolved_model = (ucfg.model or cfg.model_override or (pinfo.default_model if pinfo else "") or base_endpoint.model or "default").strip()
+        resolved_format = ucfg.api_format or (pinfo.api_format if pinfo else base_endpoint.api_format)
+        extra_headers = dict(pinfo.extra_headers) if pinfo else {}
+        provider_name = pinfo.name if pinfo else pid
+
+        if not resolved_url:
+            return EndpointInfo(
+                base_url="",
+                model=resolved_model,
+                ready=False,
+                reason=f"Configura la URL base del proveedor `{provider_name}` en Servicio IA.",
+                api_format=resolved_format,
+                provider_id=pid,
+                provider_name=provider_name,
+            )
+        if pinfo and pinfo.requires_api_key and not resolved_key:
+            return EndpointInfo(
+                base_url=resolved_url,
+                model=resolved_model,
+                ready=False,
+                reason=f"Introduce la API key de `{provider_name}` en Servicio IA.",
+                api_format=resolved_format,
+                provider_id=pid,
+                provider_name=provider_name,
+            )
+        if pinfo and pinfo.category == "remote" and not (ucfg.model.strip() or cfg.model_override.strip()):
+            return EndpointInfo(
+                base_url=resolved_url,
+                model="",
+                api_key=resolved_key,
+                ready=False,
+                reason=f"Conéctate a `{provider_name}` y selecciona un modelo disponible en Servicio IA.",
+                api_format=resolved_format,
+                provider_id=pid,
+                provider_name=provider_name,
+            )
+
+        return EndpointInfo(
+            base_url=resolved_url,
+            model=resolved_model,
+            api_key=resolved_key,
+            engine=pid,
+            ready=True,
+            api_format=resolved_format,
+            provider_id=pid,
+            provider_name=provider_name,
+            extra_headers=extra_headers,
+        )
+
+    async def collect_tools(self) -> tuple[list[dict[str, Any]], list[str]]:
+        cfg = self.get_config()
+        schemas: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        if cfg.enable_core_tools:
+            schemas.extend(CORE_TOOL_SCHEMAS)
+        if cfg.enable_mcp:
+            mcp_schemas, _, mcp_errors = await self.mcp.discover_all_tools()
+            schemas.extend(mcp_schemas)
+            warnings.extend(mcp_errors)
+        return schemas, warnings
+
+    async def preview_system_prompt(self, workspace: Optional[str] = None) -> tuple[str, list[dict[str, Any]], list[str]]:
+        cfg = self.get_config()
+        ws = (workspace or cfg.workspace_dir or self.default_workspace).strip()
+        tools, warnings = await self.collect_tools()
+        rendered = self.prompts.render_system_prompt(
+            workspace=ws,
+            tools_summary=describe_tools(tools),
+            extra_note=cfg.extra_system_note,
+        )
+        return rendered, tools, warnings
+
+    def abort(self, session_id: str) -> bool:
+        ev = self._abort_events.get(session_id)
+        if ev is not None:
+            ev.set()
+            return True
+        return False
+
+    @staticmethod
+    def _sanitize_history_for_api(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for m in messages:
+            role = m.get("role")
+            if role == "user":
+                out.append({"role": "user", "content": m.get("content", "")})
+            elif role == "assistant":
+                item: dict[str, Any] = {"role": "assistant", "content": m.get("content", "")}
+                if m.get("tool_calls"):
+                    item["tool_calls"] = m["tool_calls"]
+                    if not item["content"]:
+                        item["content"] = None
+                out.append(item)
+            elif role == "tool":
+                out.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": m.get("tool_call_id", ""),
+                        "name": m.get("name", ""),
+                        "content": m.get("content", ""),
+                    }
+                )
+        return out
+
+    @staticmethod
+    def _sanitize_history_for_anthropic(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        pending_tool_results: list[dict[str, Any]] = []
+
+        def flush_tools() -> None:
+            nonlocal pending_tool_results
+            if pending_tool_results:
+                out.append({"role": "user", "content": pending_tool_results})
+                pending_tool_results = []
+
+        for m in messages:
+            role = m.get("role")
+            if role == "tool":
+                pending_tool_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": str(m.get("tool_call_id") or ""),
+                        "content": str(m.get("content") or ""),
+                        "is_error": (m.get("ok") is False),
+                    }
+                )
+                continue
+
+            flush_tools()
+            if role == "user":
+                out.append({"role": "user", "content": str(m.get("content") or "")})
+            elif role == "assistant":
+                blocks: list[dict[str, Any]] = []
+                text = str(m.get("content") or "")
+                if text:
+                    blocks.append({"type": "text", "text": text})
+                for tc in m.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        inp = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                        if not isinstance(inp, dict):
+                            inp = {}
+                    except json.JSONDecodeError:
+                        inp = {}
+                    blocks.append(
+                        {
+                            "type": "tool_use",
+                            "id": str(tc.get("id") or ""),
+                            "name": str(fn.get("name") or ""),
+                            "input": inp,
+                        }
+                    )
+                out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
+
+        flush_tools()
+        return out
+
+    async def _stream_anthropic_completion(
+        self,
+        client: httpx.AsyncClient,
+        endpoint: EndpointInfo,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        cfg: AgentConfig,
+        abort_ev: asyncio.Event,
+    ) -> AsyncIterator[dict[str, Any]]:
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": endpoint.api_key,
+            "anthropic-version": "2023-06-01",
+            **(endpoint.extra_headers or {}),
+        }
+        base = endpoint.base_url.rstrip("/")
+        url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+
+        payload: dict[str, Any] = {
+            "model": endpoint.model,
+            "system": system_prompt,
+            "messages": self._sanitize_history_for_anthropic(messages),
+            "max_tokens": cfg.max_tokens,
+            "temperature": cfg.temperature,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = [
+                {
+                    "name": t["function"]["name"],
+                    "description": t["function"].get("description", ""),
+                    "input_schema": t["function"].get("parameters", {"type": "object", "properties": {}}),
+                }
+                for t in tools
+                if t.get("function")
+            ]
+
+        t0 = time.perf_counter()
+        first_tok_at: Optional[float] = None
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_acc: dict[int, dict[str, Any]] = {}
+        usage_prompt = 0
+        usage_output = 0
+        chunk_count = 0
+
+        async with client.stream("POST", url, json=payload, headers=headers) as resp:
+            if resp.status_code >= 400:
+                err_bytes = await resp.aread()
+                raise RuntimeError(f"HTTP {resp.status_code} de Anthropic: {err_bytes.decode('utf-8', 'replace')}")
+
+            async for raw_line in resp.aiter_lines():
+                if abort_ev.is_set():
+                    break
+                if not raw_line or not raw_line.startswith("data:"):
+                    continue
+                data_part = raw_line[5:].strip()
+                if not data_part or data_part == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(data_part)
+                except json.JSONDecodeError:
+                    continue
+
+                ev_type = ev.get("type")
+                if ev_type == "message_start":
+                    u = (ev.get("message") or {}).get("usage") or {}
+                    usage_prompt = int(u.get("input_tokens") or usage_prompt or 0)
+                elif ev_type == "message_delta":
+                    u = ev.get("usage") or {}
+                    usage_output = int(u.get("output_tokens") or usage_output or 0)
+                elif ev_type == "content_block_start":
+                    idx = int(ev.get("index") or 0)
+                    cb = ev.get("content_block") or {}
+                    if cb.get("type") == "tool_use":
+                        init_inp = cb.get("input")
+                        arg_str = json.dumps(init_inp, ensure_ascii=False) if isinstance(init_inp, dict) and init_inp else ""
+                        tool_acc[idx] = {
+                            "id": str(cb.get("id") or f"toolu_{idx}"),
+                            "type": "function",
+                            "function": {
+                                "name": str(cb.get("name") or ""),
+                                "arguments": arg_str,
+                            },
+                        }
+                elif ev_type == "content_block_delta":
+                    idx = int(ev.get("index") or 0)
+                    delta = ev.get("delta") or {}
+                    dtype = delta.get("type")
+                    if dtype == "thinking_delta":
+                        r_piece = delta.get("thinking") or ""
+                        if r_piece:
+                            now = time.perf_counter()
+                            if first_tok_at is None:
+                                first_tok_at = now
+                            chunk_count += 1
+                            reasoning_parts.append(r_piece)
+                            yield {"type": "thinking_delta", "delta": r_piece}
+                    elif dtype == "text_delta":
+                        c_piece = delta.get("text") or ""
+                        if c_piece:
+                            now = time.perf_counter()
+                            if first_tok_at is None:
+                                first_tok_at = now
+                            chunk_count += 1
+                            content_parts.append(c_piece)
+                            yield {"type": "text_delta", "delta": c_piece}
+                    elif dtype == "input_json_delta":
+                        part = str(delta.get("partial_json") or "")
+                        if idx in tool_acc:
+                            tool_acc[idx]["function"]["arguments"] += part
+
+                    if dtype in ("thinking_delta", "text_delta") and self._on_progress:
+                        now = time.perf_counter()
+                        elapsed = max(0.05, now - (first_tok_at or t0))
+                        live_tps = (usage_output or chunk_count) / elapsed
+                        ttft_ms = ((first_tok_at - t0) * 1000.0) if first_tok_at else None
+                        self._on_progress(live_tps, ttft_ms)
+
+        elapsed = max(0.05, time.perf_counter() - (first_tok_at or t0))
+        final_out = usage_output or chunk_count
+        final_tps = final_out / elapsed if final_out > 0 else 0.0
+        ttft_ms = ((first_tok_at - t0) * 1000.0) if first_tok_at else 0.0
+        if self._on_complete:
+            self._on_complete(usage_prompt, final_out, final_tps, ttft_ms)
+
+        assembled_tools = []
+        for k in sorted(tool_acc.keys()):
+            tc = tool_acc[k]
+            if not tc["function"]["arguments"]:
+                tc["function"]["arguments"] = "{}"
+            if tc["function"]["name"]:
+                assembled_tools.append(tc)
+
+        yield {
+            "type": "_step_complete",
+            "content": "".join(content_parts),
+            "reasoning": "".join(reasoning_parts),
+            "tool_calls": assembled_tools,
+            "prompt_tokens": usage_prompt,
+            "output_tokens": final_out,
+            "ttft_ms": ttft_ms,
+            "decode_tps": final_tps,
+        }
+
+    async def _stream_completion(
+        self,
+        client: httpx.AsyncClient,
+        endpoint: EndpointInfo,
+        payload: dict[str, Any],
+        abort_ev: asyncio.Event,
+    ) -> AsyncIterator[dict[str, Any]]:
+        headers = {"Content-Type": "application/json", **(endpoint.extra_headers or {})}
+        if endpoint.api_key:
+            headers["Authorization"] = f"Bearer {endpoint.api_key}"
+
+        base = endpoint.base_url.rstrip("/")
+        url = (
+            base
+            if base.endswith("/chat/completions")
+            else (f"{base}/chat/completions" if (base.endswith("/v1") or base.endswith("/openai") or base.endswith("/inference")) else f"{base}/v1/chat/completions")
+        )
+
+        t0 = time.perf_counter()
+        first_tok_at: Optional[float] = None
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_acc: dict[int, dict[str, Any]] = {}
+        usage_prompt = 0
+        usage_output = 0
+        chunk_count = 0
+
+        async with client.stream("POST", url, json=payload, headers=headers) as resp:
+            if resp.status_code >= 400:
+                err_bytes = await resp.aread()
+                raise RuntimeError(f"HTTP {resp.status_code} del modelo: {err_bytes.decode('utf-8', 'replace')}")
+
+            ctype = resp.headers.get("content-type", "").lower()
+            if "text/event-stream" not in ctype:
+                raw_json = json.loads((await resp.aread()).decode("utf-8", "replace"))
+                msg = ((raw_json.get("choices") or [{}])[0]).get("message") or {}
+                txt = msg.get("content") or ""
+                rtxt = msg.get("reasoning_content") or ""
+                u = raw_json.get("usage") or {}
+                if rtxt:
+                    yield {"type": "thinking_delta", "delta": rtxt}
+                if txt:
+                    yield {"type": "text_delta", "delta": txt}
+                yield {
+                    "type": "_step_complete",
+                    "content": txt,
+                    "reasoning": rtxt,
+                    "tool_calls": msg.get("tool_calls") or [],
+                    "prompt_tokens": int(u.get("prompt_tokens") or 0),
+                    "output_tokens": int(u.get("completion_tokens") or 0),
+                    "ttft_ms": (time.perf_counter() - t0) * 1000.0,
+                    "decode_tps": 0.0,
+                }
+                return
+
+            async for raw_line in resp.aiter_lines():
+                if abort_ev.is_set():
+                    break
+                if not raw_line or not raw_line.startswith("data:"):
+                    continue
+                data_part = raw_line[5:].strip()
+                if data_part == "[DONE]":
+                    break
+                try:
+                    parsed = json.loads(data_part)
+                except json.JSONDecodeError:
+                    continue
+
+                if isinstance(parsed.get("usage"), dict):
+                    u = parsed["usage"]
+                    usage_prompt = int(u.get("prompt_tokens") or usage_prompt or 0)
+                    usage_output = int(u.get("completion_tokens") or usage_output or 0)
+
+                choices = parsed.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+
+                r_piece = delta.get("reasoning_content") or ""
+                if r_piece:
+                    now = time.perf_counter()
+                    if first_tok_at is None:
+                        first_tok_at = now
+                    chunk_count += 1
+                    reasoning_parts.append(r_piece)
+                    yield {"type": "thinking_delta", "delta": r_piece}
+
+                c_piece = delta.get("content") or ""
+                if c_piece:
+                    now = time.perf_counter()
+                    if first_tok_at is None:
+                        first_tok_at = now
+                    chunk_count += 1
+                    content_parts.append(c_piece)
+                    yield {"type": "text_delta", "delta": c_piece}
+
+                if r_piece or c_piece:
+                    now = time.perf_counter()
+                    elapsed = max(0.05, now - (first_tok_at or t0))
+                    live_tps = (usage_output or chunk_count) / elapsed
+                    ttft_ms = ((first_tok_at - t0) * 1000.0) if first_tok_at else None
+                    if self._on_progress:
+                        self._on_progress(live_tps, ttft_ms)
+
+                tc_deltas = delta.get("tool_calls") or []
+                if isinstance(tc_deltas, list):
+                    for tc in tc_deltas:
+                        if not isinstance(tc, dict):
+                            continue
+                        idx = int(tc.get("index") if tc.get("index") is not None else len(tool_acc))
+                        entry = tool_acc.setdefault(
+                            idx,
+                            {
+                                "id": tc.get("id") or f"call_{idx}_{int(time.time()*1000)}",
+                                "type": "function",
+                                "function": {"name": "", "arguments": ""},
+                            },
+                        )
+                        if tc.get("id"):
+                            entry["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            entry["function"]["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += str(fn["arguments"])
+
+        elapsed = max(0.05, time.perf_counter() - (first_tok_at or t0))
+        final_out = usage_output or chunk_count
+        final_tps = final_out / elapsed if final_out > 0 else 0.0
+        ttft_ms = ((first_tok_at - t0) * 1000.0) if first_tok_at else 0.0
+        if self._on_complete:
+            self._on_complete(usage_prompt, final_out, final_tps, ttft_ms)
+
+        assembled_tools = [tool_acc[k] for k in sorted(tool_acc.keys()) if tool_acc[k]["function"]["name"]]
+        yield {
+            "type": "_step_complete",
+            "content": "".join(content_parts),
+            "reasoning": "".join(reasoning_parts),
+            "tool_calls": assembled_tools,
+            "prompt_tokens": usage_prompt,
+            "output_tokens": final_out,
+            "ttft_ms": ttft_ms,
+            "decode_tps": final_tps,
+        }
+
+    async def run_turn(
+        self,
+        session_id: str,
+        user_message: str,
+        endpoint_info: EndpointInfo,
+        workspace_override: Optional[str] = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        session = self.sessions.get_session(session_id)
+        if session is None:
+            raise ValueError(f"Sesión no encontrada: {session_id}")
+
+        ep = self.resolve_endpoint(endpoint_info)
+        if not ep.ready or not ep.base_url:
+            yield {"type": "error", "error": ep.reason or "No hay servidor LLM activo ni endpoint personalizado configurado."}
+            return
+
+        cfg = self.get_config()
+        ws = (workspace_override or session.workspace or cfg.workspace_dir or self.default_workspace).strip()
+        ws_path = Path(ws).expanduser()
+        if not session.workspace:
+            session.workspace = str(ws_path)
+        if session.title == "Nueva sesión" and user_message.strip():
+            session.title = user_message.strip().splitlines()[0][:56]
+
+        session.messages.append({"role": "user", "content": user_message})
+        self.sessions.save_session(session)
+
+        tools, mcp_warnings = await self.collect_tools()
+        system_prompt = self.prompts.render_system_prompt(
+            workspace=str(ws_path),
+            tools_summary=describe_tools(tools),
+            extra_note=cfg.extra_system_note,
+        )
+        yield {
+            "type": "system_prompt",
+            "content": system_prompt,
+            "tool_count": len(tools),
+            "warnings": mcp_warnings,
+            "workspace": str(ws_path),
+        }
+
+        abort_ev = asyncio.Event()
+        self._abort_events[session_id] = abort_ev
+        total_prompt = 0
+        total_output = 0
+        last_ttft = 0.0
+        last_tps = 0.0
+
+        try:
+            async with httpx.AsyncClient(timeout=None) as client:
+                for step in range(1, cfg.max_steps + 1):
+                    if abort_ev.is_set():
+                        yield {"type": "error", "error": "Ejecución detenida por el usuario."}
+                        break
+
+                    yield {"type": "step_start", "step": step, "max_steps": cfg.max_steps}
+
+                    step_res: dict[str, Any] = {}
+                    if ep.api_format == "anthropic":
+                        stream_iter = self._stream_anthropic_completion(
+                            client, ep, system_prompt, session.messages, tools, cfg, abort_ev
+                        )
+                    else:
+                        api_messages = [
+                            {"role": "system", "content": system_prompt},
+                            *self._sanitize_history_for_api(session.messages),
+                        ]
+                        payload: dict[str, Any] = {
+                            "model": ep.model,
+                            "messages": api_messages,
+                            "stream": True,
+                            "stream_options": {"include_usage": True},
+                            "temperature": cfg.temperature,
+                            "max_tokens": cfg.max_tokens,
+                        }
+                        if tools:
+                            payload["tools"] = tools
+                            payload["tool_choice"] = "auto"
+                        stream_iter = self._stream_completion(client, ep, payload, abort_ev)
+
+                    async for ev in stream_iter:
+                        if ev.get("type") == "_step_complete":
+                            step_res = ev
+                        else:
+                            yield ev
+
+                    total_prompt += int(step_res.get("prompt_tokens") or 0)
+                    total_output += int(step_res.get("output_tokens") or 0)
+                    last_ttft = float(step_res.get("ttft_ms") or last_ttft)
+                    last_tps = float(step_res.get("decode_tps") or last_tps)
+
+                    yield {
+                        "type": "usage",
+                        "prompt_tokens": total_prompt,
+                        "output_tokens": total_output,
+                        "ttft_ms": round(last_ttft, 1),
+                        "decode_tps": round(last_tps, 2),
+                    }
+
+                    assistant_msg: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": step_res.get("content") or "",
+                    }
+                    if step_res.get("reasoning"):
+                        assistant_msg["reasoning"] = step_res["reasoning"]
+                    tool_calls = step_res.get("tool_calls") or []
+                    if tool_calls:
+                        assistant_msg["tool_calls"] = tool_calls
+
+                    session.messages.append(assistant_msg)
+                    self.sessions.save_session(session)
+
+                    if abort_ev.is_set():
+                        yield {"type": "error", "error": "Ejecución detenida por el usuario."}
+                        break
+
+                    if not tool_calls:
+                        break
+
+                    for tc in tool_calls:
+                        tc_id = str(tc.get("id") or "")
+                        fn = tc.get("function") or {}
+                        fn_name = str(fn.get("name") or "")
+                        raw_args = fn.get("arguments") or "{}"
+                        try:
+                            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                            if not isinstance(parsed_args, dict):
+                                parsed_args = {}
+                        except json.JSONDecodeError:
+                            parsed_args = {}
+
+                        yield {
+                            "type": "tool_call",
+                            "id": tc_id,
+                            "name": fn_name,
+                            "arguments": parsed_args,
+                        }
+
+                        if fn_name in ("read", "write", "edit", "bash"):
+                            ok, output = await execute_core_tool(ws_path, fn_name, parsed_args)
+                        else:
+                            ok, output = await self.mcp.call_tool(fn_name, parsed_args)
+
+                        yield {
+                            "type": "tool_result",
+                            "tool_call_id": tc_id,
+                            "name": fn_name,
+                            "ok": ok,
+                            "output": output,
+                        }
+
+                        session.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "name": fn_name,
+                                "ok": ok,
+                                "content": output,
+                            }
+                        )
+                        self.sessions.save_session(session)
+                else:
+                    yield {
+                        "type": "error",
+                        "error": f"Se alcanzó el límite máximo de {cfg.max_steps} pasos en este turno.",
+                    }
+        except Exception as exc:
+            yield {"type": "error", "error": str(exc)}
+        finally:
+            self._abort_events.pop(session_id, None)
+
+        yield {
+            "type": "done",
+            "session": session.model_dump(mode="json"),
+            "stats": {
+                "prompt_tokens": total_prompt,
+                "output_tokens": total_output,
+                "ttft_ms": round(last_ttft, 1),
+                "decode_tps": round(last_tps, 2),
+            },
+        }
+
+    async def compact_session(self, session_id: str, endpoint_info: EndpointInfo) -> AgentSession:
+        session = self.sessions.get_session(session_id)
+        if session is None:
+            raise ValueError(f"Sesión no encontrada: {session_id}")
+        if not session.messages:
+            return session
+
+        ep = self.resolve_endpoint(endpoint_info)
+        if not ep.ready or not ep.base_url:
+            raise RuntimeError(ep.reason or "No hay endpoint LLM disponible para compactar.")
+
+        compact_prompt = self.prompts.get_prompt("compaction").content
+        transcript_lines: list[str] = []
+        for m in session.messages:
+            role = m.get("role", "unknown").upper()
+            content = str(m.get("content") or "")
+            if len(content) > 4000:
+                content = content[:4000] + "\n... [truncado]"
+            transcript_lines.append(f"[{role}]\n{content}")
+
+        base = ep.base_url.rstrip("/")
+        if ep.api_format == "anthropic":
+            url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": ep.api_key,
+                "anthropic-version": "2023-06-01",
+                **(ep.extra_headers or {}),
+            }
+            payload = {
+                "model": ep.model,
+                "system": compact_prompt,
+                "messages": [{"role": "user", "content": "\n\n".join(transcript_lines)}],
+                "max_tokens": 4096,
+                "temperature": 0.2,
+            }
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                r = await client.post(url, json=payload, headers=headers)
+                r.raise_for_status()
+                data = r.json()
+            blocks = data.get("content") or []
+            summary = "\n".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        else:
+            payload = {
+                "model": ep.model,
+                "messages": [
+                    {"role": "system", "content": compact_prompt},
+                    {"role": "user", "content": "\n\n".join(transcript_lines)},
+                ],
+                "stream": False,
+                "temperature": 0.2,
+                "max_tokens": 4096,
+            }
+            headers = {"Content-Type": "application/json", **(ep.extra_headers or {})}
+            if ep.api_key:
+                headers["Authorization"] = f"Bearer {ep.api_key}"
+
+            url = (
+                base
+                if base.endswith("/chat/completions")
+                else (f"{base}/chat/completions" if (base.endswith("/v1") or base.endswith("/openai") or base.endswith("/inference")) else f"{base}/v1/chat/completions")
+            )
+
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                r = await client.post(url, json=payload, headers=headers)
+                r.raise_for_status()
+                data = r.json()
+
+            summary = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+        if not summary.strip():
+            raise RuntimeError("El modelo devolvió un resumen vacío al compactar.")
+
+        session.messages = [
+            {
+                "role": "assistant",
+                "content": f"## Resumen de sesión compactada\n\n{summary.strip()}",
+            }
+        ]
+        return self.sessions.save_session(session)

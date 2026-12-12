@@ -1,0 +1,142 @@
+name: Build Installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Python dependencies
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-build.txt
+      - name: Build frontend, run tests and PyInstaller bundle
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+          cd ..
+          .\.venv\Scripts\python.exe -m pytest tests -v
+          .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging\MicroHarness.spec
+      - name: Build Inno Setup installer
+        run: |
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y
+            $iscc = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          & $iscc packaging\MicroHarness.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MicroHarness-windows-x64
+          path: release/*.exe
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Python dependencies
+        run: |
+          python3 -m venv .venv
+          ./.venv/bin/python -m pip install --upgrade pip
+          ./.venv/bin/python -m pip install -r requirements-macos.txt -r requirements-build.txt
+      - name: Build frontend, run tests and package DMG
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+          cd ..
+          ./.venv/bin/python -m pytest tests -v
+          SKIP_FRONTEND=1 bash packaging/macos/build_micro_harness_dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MicroHarness-macos-arm64
+          path: release/*.dmg
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Linux GTK/WebKit system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libcairo2-dev libgirepository1.0-dev pkg-config dpkg
+      - name: Install Python dependencies
+        run: |
+          python3 -m venv .venv
+          ./.venv/bin/python -m pip install --upgrade pip
+          ./.venv/bin/python -m pip install -r requirements.txt -r requirements-build.txt
+          ./.venv/bin/python -m pip install PyGObject || true
+      - name: Build frontend, run tests and package Linux bundles
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+          cd ..
+          ./.venv/bin/python -m pytest tests -v
+          SKIP_FRONTEND=1 bash packaging/linux/build_micro_harness_linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MicroHarness-linux-x86_64
+          path: |
+            release/*.deb
+            release/*.tar.gz
+            release/*.AppImage
+          if-no-files-found: ignore
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          FILES=(artifacts/*/*.exe artifacts/*/*.dmg artifacts/*/*.deb artifacts/*/*.tar.gz artifacts/*/*.AppImage)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "No release artifacts found to attach." >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "${FILES[@]}" \
+            --title "MicroHarness $GITHUB_REF_NAME" \
+            --generate-notes
