@@ -13,7 +13,8 @@
 
 ## Características principales
 
-- **7 herramientas nativas esenciales:** `read`, `list_dir`, `glob`, `grep`, `write` (creación de carpetas), `edit` (reemplazo exacto con diff unificado) y `bash`.
+- **9 herramientas nativas esenciales:** `read`, `list_dir`, `glob`, `grep`, `write` (creación de carpetas), `edit` (reemplazo exacto con diff unificado), `bash`, `skill` y `browser`.
+- **Seguridad integrada por defecto:** almacenamiento seguro de credenciales en keyring del sistema (`micro_harness/secrets.py`), aislamiento de entorno en servidores MCP `stdio`, confinamiento de lectura/escritura al workspace (incluidos symlinks), confianza explícita de instrucciones del proyecto (*Workspace Trust*), filtro `LocalOnlyMiddleware` / SPA y verificación `SHA256SUMS` (+ firma Ed25519 opcional) en el auto-updater.
 - **Sistema de permisos en 3 modos:** `Estricto` (pide confirmación por acción), `Laxo` (lecturas automáticas, confirmación en cambios, comandos, acciones web y MCPs) y `Todo permitido` (autónomo), con tarjetas interactivas en la UI y soporte en CLI (`/mode`).
 - **Navegador nativo integrado vía CDP (`browser`):** automatización ligera sobre Edge/Chrome/Chromium instalado (sin dependencias extra) con indexado *Set-of-Marks* (`[1]`, `[2]`...), capturas limpias/anotadas y panel lateral interactivo en vivo (URL, pestañas, clicks directos y ventana visible).
 - **Skills transparentes autocreables (`skill`):** habilidades reutilizables en Markdown (`SKILL.md`) globales (`~/.micro_harness/skills/`) y por proyecto (`.microharness/skills/`), editables desde la pestaña **Skills** e inyectadas en el catálogo del system prompt.
@@ -68,6 +69,43 @@ python -m micro_harness --serve --port 8787
   ```
 - **macOS (`.dmg`):** `bash packaging/macos/build_micro_harness_dmg.sh`
 - **Linux (`.tar.gz`, `.deb`, `.AppImage`):** `bash packaging/linux/build_micro_harness_linux.sh`
+- **Paquete runtime embebible (para OmniLLm):** `PYTHONPATH=. python packaging/build_runtime_bundle.py` (genera `release/MicroHarness-runtime-<version>.tar.gz`, verificado junto a `SHA256SUMS` en cada release de GitHub).
+
+---
+
+## Arquitectura y relación con OmniLLm (fuente única)
+
+A partir de `v1.0.3` / `v1.0.4`, **`cobraneeo/MicroHarness` es la única fuente de código (*single source of truth*)** para todo el harness agéntico. Se ha eliminado la copia duplicada que existía dentro de [OmniLLm](https://github.com/cobraneeo/OmniLLm) y ambos repositorios comparten exactamente el mismo código sin duplicación.
+
+### Cambios unificados desde ambos repositorios
+
+Todos los desarrollos realizados previamente en paralelo han quedado consolidados aquí:
+
+- **Desde el harness integrado en OmniLLm (`v1.0.2` / incidencias `#2`–`#7`):**
+  - Almacenamiento de API keys en el keyring del SO (`micro_harness/secrets.py`), enmascarado en API REST y ausencia de secretos en claro en disco.
+  - Aislamiento por defecto de variables de entorno en servidores MCP `stdio` (`inherit_env: false`).
+  - Confinamiento de rutas de herramientas (`read`/`list_dir`/`glob`/`grep`/`write`/`edit`) al workspace y `allowed_paths`, validando symlinks.
+  - *Workspace Trust* (confirmación antes de cargar `AGENTS.md`/`CLAUDE.md` de un repositorio).
+  - Filtro `LocalOnlyMiddleware` + confinamiento de rutas estáticas SPA y verificación `SHA256SUMS` / Ed25519 en `micro_harness/updater.py`.
+- **Desde este repositorio (PR `#4` y `v1.0.3`–`v1.0.4`):**
+  - Navegador nativo por CDP (`micro_harness/browser.py`, `BrowserPanel.tsx`), sistema de *Skills* (`micro_harness/skills.py`), permisos en 3 modos (`micro_harness/permissions.py`: `strict`, `balanced`, `allow_all`), herramientas `list_dir`/`glob`/`grep`, renderizado Markdown y adjuntos multimodales.
+  - Modo embebido `?embedded=1` en el frontend (`App.tsx`, `vite.config.ts` con `base: './'`, sincronización de estado por `postMessage`) y generador del paquete runtime (`packaging/build_runtime_bundle.py`).
+
+### ¿Dónde va cada parte ahora?
+
+| Componente / Cambio | Repositorio destino | Ruta / Detalle |
+| --- | --- | --- |
+| Motor agéntico, herramientas, navegador CDP, skills, permisos, MCP, secretos, `LocalOnlyMiddleware`, `UpdateManager` | **`cobraneeo/MicroHarness`** | `micro_harness/*.py` |
+| Interfaz de escritorio y UI embebida del agente (`AgentPage`, `BrowserPanel`, `MarkdownView`) | **`cobraneeo/MicroHarness`** | `frontend/` (soporta modo standalone y `?embedded=1`) |
+| Instaladores standalone de MicroHarness (`.exe`, `.dmg`, `.deb`, `.AppImage`) y paquete runtime | **`cobraneeo/MicroHarness`** | `packaging/` y `packaging/build_runtime_bundle.py` |
+| Orquestador multimotor (Basalt, Strata, llama.cpp, vLLM, Ollama), Hugging Face Hub, telemetría GPU/RAM y conectores | **`cobraneeo/OmniLLm`** | `backend/` y `frontend/` de OmniLLm |
+| Consumo de MicroHarness dentro de OmniLLm (sin duplicar código) | **`cobraneeo/OmniLLm`** | Submódulo `external/MicroHarness` + `backend/harness_loader.py` |
+
+> **Dónde abrir Issues y PRs:** cualquier cambio, corrección o mejora del agente, herramientas, navegador CDP, skills, permisos, MCP o UI del chat debe hacerse en **`cobraneeo/MicroHarness`**. En **`cobraneeo/OmniLLm`** únicamente van cambios de motores de inferencia, telemetría, descargas Hub o la integración con el submódulo (`backend/harness_loader.py`).
+
+### Actualizaciones automáticas dentro de OmniLLm
+
+Cada release de **MicroHarness** publica en GitHub el archivo multiplataforma `MicroHarness-runtime-<version>.tar.gz` junto con `SHA256SUMS`. OmniLLm consulta automáticamente las releases de `cobraneeo/MicroHarness`, verifica su hash SHA-256 (y firma Ed25519 si está configurada) e instala la actualización como *overlay* en tiempo de ejecución sin necesidad de recompilar OmniLLm.
 
 ---
 
