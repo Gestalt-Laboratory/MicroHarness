@@ -1,17 +1,33 @@
-"""Core workspace tools: read, write, edit, bash."""
+"""Core workspace tools: read, write, edit, bash, list_dir, glob, grep."""
 from __future__ import annotations
 
 import asyncio
 import difflib
+import fnmatch
 import os
+import re
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
 MAX_READ_CHARS = 36000
 MAX_BASH_CHARS = 24000
+MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
+IGNORED_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    "dist",
+    "build",
+}
+
+CORE_TOOL_NAMES = {"read", "write", "edit", "bash", "list_dir", "glob", "grep"}
 
 CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -27,6 +43,55 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "limit": {"type": "integer", "description": "Máximo de líneas a leer. Por defecto 250."},
                 },
                 "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_dir",
+            "description": "Lista archivos y subcarpetas de un directorio de forma multiplataforma omitiendo carpetas ruidosas (.git, node_modules, .venv, etc.).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Ruta relativa al workspace o absoluta (por defecto '.')."},
+                    "max_depth": {"type": "integer", "description": "Profundidad máxima (1-5, por defecto 2)."},
+                    "max_entries": {"type": "integer", "description": "Máximo de entradas a mostrar (1-500, por defecto 200)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "glob",
+            "description": "Busca archivos que coincidan con un patrón glob (ej. '**/*.py', 'src/**/*.ts').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Patrón glob a buscar."},
+                    "path": {"type": "string", "description": "Directorio base de búsqueda (por defecto '.')."},
+                    "max_results": {"type": "integer", "description": "Máximo de archivos devueltos (1-500, por defecto 200)."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep",
+            "description": "Busca texto o expresiones regulares dentro de archivos del workspace mostrando ruta, línea y contenido.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Texto o expresión regular a buscar."},
+                    "path": {"type": "string", "description": "Archivo o directorio donde buscar (por defecto '.')."},
+                    "glob_filter": {"type": "string", "description": "Filtro opcional de archivos (ej. '*.py', 'src/**/*.ts')."},
+                    "case_sensitive": {"type": "boolean", "description": "Distinguir mayúsculas/minúsculas (por defecto false)."},
+                    "max_matches": {"type": "integer", "description": "Máximo de coincidencias (1-300, por defecto 100)."},
+                },
+                "required": ["pattern"],
             },
         },
     },
@@ -219,6 +284,223 @@ def _run_bash_sync(workspace: Path, command: str, timeout: int) -> tuple[bool, s
         return False, f"Error ejecutando comando: {exc}"
 
 
+def _format_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KiB"
+    return f"{num_bytes / (1024 * 1024):.1f} MiB"
+
+
+def _match_glob(rel_posix: str, pattern: str) -> bool:
+    pat = (pattern or "").strip().replace("\\", "/").lstrip("./")
+    if not pat:
+        return True
+    p = PurePosixPath(rel_posix)
+    candidates = [pat]
+    if pat.startswith("**/"):
+        candidates.append(pat[3:])
+    if "/**/" in pat:
+        candidates.append(pat.replace("/**/", "/"))
+    for cand in candidates:
+        if fnmatch.fnmatch(rel_posix, cand):
+            return True
+        try:
+            if p.match(cand):
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def _iter_workspace_files(root: Path):
+    """Yield `(abs_path, rel_posix)` pruning noisy IGNORED_DIRS."""
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop(0)
+        try:
+            entries = sorted(os.scandir(current), key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        subdirs: list[Path] = []
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name in IGNORED_DIRS:
+                        continue
+                    subdirs.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    p = Path(entry.path)
+                    rel = p.relative_to(root).as_posix()
+                    yield p, rel
+            except OSError:
+                continue
+        if subdirs:
+            stack = subdirs + stack
+
+
+def tool_list_dir(
+    workspace: Path,
+    path: str = ".",
+    max_depth: int = 2,
+    max_entries: int = 200,
+    allowed_paths: Optional[list[str]] = None,
+) -> tuple[bool, str]:
+    target = _resolve_path(workspace, path or ".", allowed_paths=allowed_paths)
+    if not target.exists():
+        return False, f"Directorio no encontrado: {target}"
+    if not target.is_dir():
+        return False, f"No es un directorio: {target}"
+
+    depth_limit = max(1, min(5, int(max_depth or 2)))
+    entry_limit = max(1, min(500, int(max_entries or 200)))
+    lines: list[str] = []
+    truncated = False
+
+    def _walk(cur: Path, depth: int, prefix: str) -> None:
+        nonlocal truncated
+        if len(lines) >= entry_limit:
+            truncated = True
+            return
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            return
+        entries.sort(key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+        for entry in entries:
+            if len(lines) >= entry_limit:
+                truncated = True
+                return
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                if entry.name in IGNORED_DIRS:
+                    continue
+                lines.append(f"{prefix}{entry.name}/ [dir]")
+                if depth < depth_limit:
+                    _walk(Path(entry.path), depth + 1, prefix + "  ")
+            else:
+                try:
+                    sz = entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    sz = 0
+                lines.append(f"{prefix}{entry.name} ({_format_size(sz)})")
+
+    _walk(target, 1, "")
+    header = f"[{target} · {len(lines)} entradas]"
+    if not lines:
+        return True, f"{header}\n(directorio vacío)"
+    body = "\n".join(lines)
+    if truncated:
+        body += f"\n... [limitado a {entry_limit} entradas]"
+    return True, f"{header}\n{body}"
+
+
+def tool_glob(
+    workspace: Path,
+    pattern: str,
+    path: str = ".",
+    max_results: int = 200,
+    allowed_paths: Optional[list[str]] = None,
+) -> tuple[bool, str]:
+    pat = (pattern or "").strip()
+    if not pat:
+        return False, "El parámetro `pattern` es obligatorio."
+    target = _resolve_path(workspace, path or ".", allowed_paths=allowed_paths)
+    if not target.exists():
+        return False, f"Directorio no encontrado: {target}"
+    if not target.is_dir():
+        return False, f"No es un directorio: {target}"
+
+    limit = max(1, min(500, int(max_results or 200)))
+    matches: list[str] = []
+    truncated = False
+    for _, rel in _iter_workspace_files(target):
+        if _match_glob(rel, pat):
+            matches.append(rel)
+            if len(matches) >= limit:
+                truncated = True
+                break
+
+    header = f"[{target} · patrón `{pat}` · {len(matches)} archivo(s)]"
+    if not matches:
+        return True, f"{header}\n(sin coincidencias)"
+    body = "\n".join(matches)
+    if truncated:
+        body += f"\n... [limitado a {limit} resultados]"
+    return True, f"{header}\n{body}"
+
+
+def tool_grep(
+    workspace: Path,
+    pattern: str,
+    path: str = ".",
+    glob_filter: str = "",
+    case_sensitive: bool = False,
+    max_matches: int = 100,
+    allowed_paths: Optional[list[str]] = None,
+) -> tuple[bool, str]:
+    raw_pat = pattern or ""
+    if not raw_pat:
+        return False, "El parámetro `pattern` es obligatorio."
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        regex = re.compile(raw_pat, flags)
+    except re.error as exc:
+        return False, f"Expresión regular inválida `{raw_pat}`: {exc}"
+
+    target = _resolve_path(workspace, path or ".", allowed_paths=allowed_paths)
+    if not target.exists():
+        return False, f"Ruta no encontrada: {target}"
+
+    limit = max(1, min(300, int(max_matches or 100)))
+    matches: list[str] = []
+    truncated = False
+
+    def _search_file(file_path: Path, display_rel: str) -> None:
+        nonlocal truncated
+        try:
+            st = file_path.stat()
+            if st.st_size > MAX_GREP_FILE_BYTES:
+                return
+            raw = file_path.read_bytes()
+        except OSError:
+            return
+        if b"\x00" in raw[:4096]:
+            return
+        text = raw.decode("utf-8", errors="replace")
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            if regex.search(line):
+                snippet = line if len(line) <= 300 else line[:300] + "..."
+                matches.append(f"{display_rel}:{line_no}: {snippet}")
+                if len(matches) >= limit:
+                    truncated = True
+                    return
+
+    if target.is_file():
+        _search_file(target, target.name)
+    else:
+        gfilter = (glob_filter or "").strip()
+        for fpath, rel in _iter_workspace_files(target):
+            if gfilter and not (_match_glob(rel, gfilter) or fnmatch.fnmatch(fpath.name, gfilter)):
+                continue
+            _search_file(fpath, rel)
+            if truncated:
+                break
+
+    header = f"[{target} · grep `{raw_pat}` · {len(matches)} coincidencia(s)]"
+    if not matches:
+        return True, f"{header}\n(sin coincidencias)"
+    body = "\n".join(matches)
+    if len(body) > MAX_READ_CHARS:
+        body = body[:MAX_READ_CHARS] + "\n... [salida truncada por tamaño]"
+    elif truncated:
+        body += f"\n... [limitado a {limit} coincidencias]"
+    return True, f"{header}\n{body}"
+
+
 async def execute_core_tool(
     workspace: Path,
     name: str,
@@ -233,6 +515,35 @@ async def execute_core_tool(
                 str(arguments.get("path") or ""),
                 int(arguments.get("offset") or 1),
                 int(arguments.get("limit") or 250),
+                allowed_paths,
+            )
+        if name == "list_dir":
+            return await asyncio.to_thread(
+                tool_list_dir,
+                workspace,
+                str(arguments.get("path") or "."),
+                int(arguments.get("max_depth") or 2),
+                int(arguments.get("max_entries") or 200),
+                allowed_paths,
+            )
+        if name == "glob":
+            return await asyncio.to_thread(
+                tool_glob,
+                workspace,
+                str(arguments.get("pattern") or ""),
+                str(arguments.get("path") or "."),
+                int(arguments.get("max_results") or 200),
+                allowed_paths,
+            )
+        if name == "grep":
+            return await asyncio.to_thread(
+                tool_grep,
+                workspace,
+                str(arguments.get("pattern") or ""),
+                str(arguments.get("path") or "."),
+                str(arguments.get("glob_filter") or ""),
+                bool(arguments.get("case_sensitive", False)),
+                int(arguments.get("max_matches") or 100),
                 allowed_paths,
             )
         if name == "write":

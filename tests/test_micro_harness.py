@@ -45,7 +45,18 @@ async def test_core_tools_and_prompts_transparency(tmp_path: Path):
     rendered, tools, _ = await harness.preview_system_prompt(str(ws))
     assert "MI_GUIA_PERSONALIZADA" in rendered
     assert "Usa pytest siempre." in rendered
-    assert len(tools) == 4
+    assert len(tools) == 9
+    assert {t["function"]["name"] for t in tools} == {
+        "read",
+        "list_dir",
+        "glob",
+        "grep",
+        "write",
+        "edit",
+        "bash",
+        "skill",
+        "browser",
+    }
 
     harness.prompts.reset_prompt("tool_guidelines")
     assert harness.prompts.get_prompt("tool_guidelines").is_customized is False
@@ -237,7 +248,7 @@ async def test_dynamic_model_discovery_and_standalone_app(monkeypatch, tmp_path:
     with TestClient(app, base_url="http://127.0.0.1:8787") as client:
         assert client.get("/api/app/mode").json()["mode"] == "microharness"
         assert client.get("/api/agent/status").json()["standalone"] is True
-        assert client.get("/api/agent/tools").json()["total"] == 4
+        assert client.get("/api/agent/tools").json()["total"] == 9
         assert client.get("/api/fs/browse", params={"mode": "folder"}).status_code == 200
 
     assert launch_micro_harness.select_webview_gui("win32") == "edgechromium"

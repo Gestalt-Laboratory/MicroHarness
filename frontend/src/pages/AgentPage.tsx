@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  BookOpen,
   Bot,
   CheckCircle2,
   Download,
@@ -8,7 +9,9 @@ import {
   FileText,
   FolderOpen,
   Globe,
+  ImagePlus,
   Minimize2,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -17,15 +20,20 @@ import {
   Search,
   Send,
   Server,
+  ShieldAlert,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Square,
   Terminal,
   Trash2,
   Wrench,
+  X,
 } from 'lucide-react'
 import { api } from '../api'
+import { BrowserPanel } from '../components/BrowserPanel'
 import { FileBrowserModal } from '../components/FileBrowserModal'
+import { MarkdownView } from '../components/MarkdownView'
 import {
   AIProviderInfo,
   AgentConfig,
@@ -33,11 +41,17 @@ import {
   AgentSession,
   AgentSessionSummary,
   AgentStatus,
+  BrowserState,
   MCPServerConfig,
+  PermissionDecision,
+  PermissionMode,
+  PermissionRequestEvent,
   ProviderUserConfig,
   ServerState,
+  SkillEntry,
   ToolApprovalRequest,
   UpdateState,
+  UploadedImage,
   WorkspaceTrustInfo,
 } from '../types'
 
@@ -46,13 +60,15 @@ interface AgentPageProps {
   standalone?: boolean
 }
 
-type AgentSubTab = 'chat' | 'providers' | 'prompts' | 'mcp' | 'options'
+type AgentSubTab = 'chat' | 'providers' | 'prompts' | 'skills' | 'mcp' | 'options'
 
 interface LiveStepItem {
-  kind: 'thinking' | 'text' | 'tool_call' | 'tool_result' | 'error'
+  kind: 'thinking' | 'text' | 'tool_call' | 'tool_result' | 'info' | 'error'
   title?: string
   text: string
   ok?: boolean
+  screenshot_url?: string
+  images?: UploadedImage[]
 }
 
 export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = false }) => {
@@ -81,10 +97,33 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
   const [mcpTestResult, setMcpTestResult] = useState<string>('')
   const [toolsInfo, setToolsInfo] = useState<{
     core_tools: Array<{ name: string; description: string }>
+    skill_tools?: Array<{ name: string; description: string }>
+    browser_tools?: Array<{ name: string; description: string }>
     mcp_tools: Array<{ qualified_name: string; server_name: string; description: string }>
     warnings: string[]
     total: number
   } | null>(null)
+
+  // Skills state
+  const [skills, setSkills] = useState<SkillEntry[]>([])
+  const [newSkillOpen, setNewSkillOpen] = useState(false)
+  const [newSkillName, setNewSkillName] = useState('')
+  const [newSkillDesc, setNewSkillDesc] = useState('')
+  const [newSkillTags, setNewSkillTags] = useState('')
+  const [newSkillScope, setNewSkillScope] = useState<'global' | 'workspace'>('global')
+  const [newSkillContent, setNewSkillContent] = useState('')
+
+  // Permissions & Browser & Multimodal state
+  const [pendingPermission, setPendingPermission] = useState<PermissionRequestEvent | null>(null)
+  const [denyReason, setDenyReason] = useState('')
+  const [resolvingPerm, setResolvingPerm] = useState(false)
+  const [browserPanelOpen, setBrowserPanelOpen] = useState(false)
+  const [browserState, setBrowserState] = useState<BrowserState | null>(null)
+  const [pendingImages, setPendingImages] = useState<UploadedImage[]>([])
+  const [lightboxUrl, setLightboxUrl] = useState<string>('')
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const fileInputRef = useRef<HTMLInputElement>(null)
 
   // Quick-add MCP form
   const [newMcpName, setNewMcpName] = useState('')
@@ -117,7 +156,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
   }
 
   const refreshAgentState = useCallback(async () => {
-    const [st, cfg, provRes, pr, mcp, sessList, tInfo, upd] = await Promise.all([
+    const [st, cfg, provRes, pr, mcp, sessList, tInfo, upd, skList, bState] = await Promise.all([
       api.agentStatus(),
       api.agentGetConfig(),
       api.agentListProviders(),
@@ -126,10 +165,14 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
       api.agentListSessions(),
       api.agentListTools().catch(() => null),
       api.getUpdateStatus().catch(() => null),
+      api.agentListSkills().catch(() => []),
+      api.agentBrowserState().catch(() => null),
     ])
     setStatus(st)
     setConfig(cfg)
     if (upd) setUpdateState(upd)
+    if (bState) setBrowserState(bState)
+    setSkills(skList)
     setProviders(provRes.providers)
     const activePid = cfg.active_provider || provRes.active_provider || 'omnillm'
     setSelectedProviderId(activePid)
@@ -313,23 +356,136 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
     setShowPromptModal(true)
   }
 
+  const handleRenameSession = async (id: string) => {
+    const clean = renameDraft.trim()
+    setRenamingSessionId(null)
+    if (!clean) return
+    const updated = await api.agentRenameSession(id, clean)
+    setSessions(await api.agentListSessions())
+    if (activeSession?.id === id) setActiveSession(updated)
+    flash('Sesión renombrada.')
+  }
+
+  const handlePermissionModeChange = async (mode: PermissionMode) => {
+    if (!config) return
+    const saved = await api.agentSaveConfig({ ...config, permission_mode: mode })
+    setConfig(saved)
+    setStatus(await api.agentStatus())
+    const labels: Record<PermissionMode, string> = {
+      strict: 'Estricto (pedir por acción)',
+      balanced: 'Laxo (lecturas automáticas)',
+      allow_all: 'Todo permitido',
+    }
+    flash(`Modo de permisos: ${labels[mode]}`)
+  }
+
+  const handleRespondPermission = async (decision: PermissionDecision) => {
+    if (!pendingPermission || resolvingPerm) return
+    setResolvingPerm(true)
+    try {
+      await api.agentRespondPermission(
+        pendingPermission.request_id,
+        decision,
+        decision === 'deny' ? denyReason : '',
+      )
+      setPendingPermission(null)
+      setDenyReason('')
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Error enviando respuesta de permiso')
+    } finally {
+      setResolvingPerm(false)
+    }
+  }
+
+  const uploadImageFile = (file: File) => {
+    const reader = new FileReader()
+    reader.onload = async () => {
+      const result = typeof reader.result === 'string' ? reader.result : ''
+      if (!result) return
+      try {
+        const uploaded = await api.agentUploadImage(file.name || 'image.png', result, file.type || 'image/png')
+        setPendingImages((prev) => [...prev, uploaded])
+      } catch (e) {
+        flash(e instanceof Error ? e.message : 'Error subiendo imagen')
+      }
+    }
+    reader.readAsDataURL(file)
+  }
+
+  const handleCreateSkill = async () => {
+    if (!newSkillName.trim() || !newSkillContent.trim()) return
+    try {
+      const ws = activeSession?.workspace || config?.workspace_dir || ''
+      const tags = newSkillTags
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean)
+      await api.agentSaveSkill(newSkillName.trim(), {
+        description: newSkillDesc.trim(),
+        content: newSkillContent,
+        enabled: true,
+        tags,
+        scope: newSkillScope,
+        workspace: ws,
+      })
+      setSkills(await api.agentListSkills(ws))
+      setNewSkillOpen(false)
+      setNewSkillName('')
+      setNewSkillDesc('')
+      setNewSkillTags('')
+      setNewSkillContent('')
+      flash('Skill guardada.')
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Error guardando skill')
+    }
+  }
+
+  const handleSaveSkillEntry = async (sk: SkillEntry) => {
+    const ws = activeSession?.workspace || config?.workspace_dir || ''
+    const saved = await api.agentSaveSkill(sk.name, {
+      description: sk.description,
+      content: sk.content,
+      enabled: sk.enabled,
+      tags: sk.tags,
+      scope: sk.scope,
+      workspace: ws,
+    })
+    setSkills((prev) => prev.map((x) => (x.name === sk.name && x.scope === sk.scope ? saved : x)))
+    flash(`Skill '${saved.name}' guardada.`)
+  }
+
+  const handleDeleteSkillEntry = async (sk: SkillEntry) => {
+    const ws = activeSession?.workspace || config?.workspace_dir || ''
+    await api.agentDeleteSkill(sk.name, sk.scope, ws)
+    setSkills((prev) => prev.filter((x) => !(x.name === sk.name && x.scope === sk.scope)))
+    flash(`Skill '${sk.name}' eliminada.`)
+  }
+
   const handleSend = async () => {
     const text = input.trim()
-    if (!text || streaming) return
+    const attachedImgs = pendingImages
+    if ((!text && attachedImgs.length === 0) || streaming) return
 
     let targetSession = activeSession
     if (!targetSession) {
-      targetSession = await api.agentCreateSession(text.slice(0, 48), config?.workspace_dir || '')
+      targetSession = await api.agentCreateSession((text || 'Imagen').slice(0, 48), config?.workspace_dir || '')
       setActiveSession(targetSession)
       setSessions(await api.agentListSessions())
     }
 
     setInput('')
+    setPendingImages([])
+    setPendingPermission(null)
+    setDenyReason('')
     setStreaming(true)
     setCurrentStepLabel('Iniciando turno...')
     setTurnStats(null)
 
-    const optimisticUser = { role: 'user' as const, content: text }
+    const optimisticUser = {
+      role: 'user' as const,
+      content: text,
+      ...(attachedImgs.length > 0 ? { images: attachedImgs } : {}),
+    }
     setActiveSession((prev) =>
       prev ? { ...prev, messages: [...prev.messages, optimisticUser] } : prev,
     )
@@ -342,6 +498,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
         body: JSON.stringify({
           message: text,
           workspace: targetSession.workspace || config?.workspace_dir || undefined,
+          images: attachedImgs,
         }),
       })
       if (!res.ok || !res.body) {
@@ -381,12 +538,20 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
               setCurrentStepLabel(`Paso ${ev.step}/${ev.max_steps}`)
             } else if (t === 'workspace_trust_required') {
               setWorkspaceTrust(ev as WorkspaceTrustInfo)
-            } else if (t === 'approval_required') {
-              setPendingApproval(ev as ToolApprovalRequest)
             } else if (t === 'thinking_delta') {
               appendDelta('thinking', ev.delta || '')
             } else if (t === 'text_delta') {
               appendDelta('text', ev.delta || '')
+            } else if (t === 'permission_request') {
+              setPendingPermission(ev as PermissionRequestEvent)
+            } else if (t === 'permission_resolved') {
+              setPendingPermission(null)
+              setDenyReason('')
+            } else if (t === 'browser_update' && ev.state) {
+              setBrowserState(ev.state as BrowserState)
+              setBrowserPanelOpen(true)
+            } else if (t === 'info') {
+              setLiveItems((prev) => [...prev, { kind: 'info', text: ev.message || '' }])
             } else if (t === 'tool_call') {
               setLiveItems((prev) => [
                 ...prev,
@@ -405,6 +570,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                   title: ev.name,
                   ok: Boolean(ev.ok),
                   text: ev.output || '',
+                  screenshot_url: ev.screenshot_url || '',
+                  images: ev.images || undefined,
                 },
               ])
             } else if (t === 'usage') {
@@ -427,12 +594,16 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
       }
       setSessions(await api.agentListSessions())
       setStatus(await api.agentStatus())
+      const ws = targetSession.workspace || config?.workspace_dir || ''
+      setSkills(await api.agentListSkills(ws).catch(() => skills))
     } catch (e) {
       setLiveItems((prev) => [
         ...prev,
         { kind: 'error', text: e instanceof Error ? e.message : 'Fallo en el stream del agente' },
       ])
     } finally {
+      setPendingPermission(null)
+      setDenyReason('')
       setStreaming(false)
       setPendingApproval(null)
       setCurrentStepLabel('')
@@ -518,8 +689,11 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
               <button className={`chip ${subTab === 'prompts' ? 'active' : ''}`} onClick={() => setSubTab('prompts')}>
                 <FileText size={12} style={{ marginRight: 4, verticalAlign: '-1px' }} /> Prompts Internos
               </button>
+              <button className={`chip ${subTab === 'skills' ? 'active' : ''}`} onClick={() => setSubTab('skills')}>
+                <BookOpen size={12} style={{ marginRight: 4, verticalAlign: '-1px' }} /> Skills ({skills.filter((s) => s.enabled).length})
+              </button>
               <button className={`chip ${subTab === 'mcp' ? 'active' : ''}`} onClick={() => setSubTab('mcp')}>
-                <Wrench size={12} style={{ marginRight: 4, verticalAlign: '-1px' }} /> MCPs y Tools ({toolsInfo?.total ?? 4})
+                <Wrench size={12} style={{ marginRight: 4, verticalAlign: '-1px' }} /> MCPs y Tools ({toolsInfo?.total ?? 9})
               </button>
               <button className={`chip ${subTab === 'options' ? 'active' : ''}`} onClick={() => setSubTab('options')}>
                 <Sliders size={12} style={{ marginRight: 4, verticalAlign: '-1px' }} /> Opciones
@@ -528,6 +702,44 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {config && (
+              <div className="chip-row" title="Modo de permisos de ejecución">
+                {(
+                  [
+                    ['strict', 'Estricto'],
+                    ['balanced', 'Laxo'],
+                    ['allow_all', 'Todo permitido'],
+                  ] as Array<[PermissionMode, string]>
+                ).map(([modeKey, label]) => (
+                  <button
+                    key={modeKey}
+                    type="button"
+                    className={`chip ${config.permission_mode === modeKey ? 'active' : ''}`}
+                    onClick={() => handlePermissionModeChange(modeKey)}
+                  >
+                    {modeKey === 'allow_all' ? (
+                      <ShieldAlert size={11} style={{ marginRight: 3, verticalAlign: '-1px' }} />
+                    ) : (
+                      <ShieldCheck size={11} style={{ marginRight: 3, verticalAlign: '-1px' }} />
+                    )}
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button
+              className={`btn btn-sm ${browserPanelOpen ? 'btn-primary' : ''}`}
+              type="button"
+              onClick={() => {
+                setSubTab('chat')
+                setBrowserPanelOpen((v) => !v)
+              }}
+              title="Mostrar u ocultar panel del navegador nativo"
+            >
+              <Globe size={13} />
+              <span>Navegador</span>
+              {browserState?.running && <span className="dot pulse" style={{ color: 'var(--emerald)' }} />}
+            </button>
             <button
               className="btn btn-sm"
               type="button"
@@ -562,7 +774,15 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
 
       {/* 1. SESSION TAB */}
       {subTab === 'chat' && (
-        <div style={{ display: 'grid', gridTemplateColumns: '230px 1fr', gap: 14, flex: 1, minHeight: 0 }}>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: browserPanelOpen ? '210px 1fr 420px' : '230px 1fr',
+            gap: 14,
+            flex: 1,
+            minHeight: 0,
+          }}
+        >
           {/* Left Session Rail */}
           <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto', padding: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -578,6 +798,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
             ) : (
               sessions.map((s) => {
                 const isActive = activeSession?.id === s.id
+                const isRenaming = renamingSessionId === s.id
                 return (
                   <div
                     key={s.id}
@@ -593,21 +814,51 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                       gap: 4,
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {s.title}
-                      </span>
-                      <button
-                        className="chip"
-                        style={{ padding: '1px 5px' }}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          handleDeleteSession(s.id)
-                        }}
-                        title="Eliminar sesión"
-                      >
-                        <Trash2 size={11} />
-                      </button>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
+                      {isRenaming ? (
+                        <input
+                          className="input"
+                          style={{ padding: '2px 6px', fontSize: 12 }}
+                          value={renameDraft}
+                          autoFocus
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onBlur={() => handleRenameSession(s.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleRenameSession(s.id)
+                            if (e.key === 'Escape') setRenamingSessionId(null)
+                          }}
+                        />
+                      ) : (
+                        <span style={{ fontSize: 12.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {s.title}
+                        </span>
+                      )}
+                      <div style={{ display: 'flex', gap: 3, flexShrink: 0 }}>
+                        <button
+                          className="chip"
+                          style={{ padding: '1px 5px' }}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setRenamingSessionId(s.id)
+                            setRenameDraft(s.title)
+                          }}
+                          title="Renombrar sesión"
+                        >
+                          <Pencil size={10} />
+                        </button>
+                        <button
+                          className="chip"
+                          style={{ padding: '1px 5px' }}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleDeleteSession(s.id)
+                          }}
+                          title="Eliminar sesión"
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
                     </div>
                     <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
                       {s.message_count} msgs
@@ -622,14 +873,16 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
           <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12, minHeight: 0 }}>
             <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10, paddingRight: 4 }}>
               {(!activeSession || activeSession.messages.length === 0) && liveItems.length === 0 ? (
-                <div style={{ margin: 'auto', textAlign: 'center', color: 'var(--text-muted)', maxWidth: 460 }}>
+                <div style={{ margin: 'auto', textAlign: 'center', color: 'var(--text-muted)', maxWidth: 480 }}>
                   <Bot size={32} color="var(--cyan)" style={{ marginBottom: 8 }} />
                   <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: 6 }}>
                     MicroHarness — tu harness ligero y completamente transparente
                   </div>
                   <div style={{ fontSize: 12.5, lineHeight: 1.5 }}>
-                    Herramientas nativas esenciales (<code className="mono">read</code>, <code className="mono">write</code>,{' '}
-                    <code className="mono">edit</code>, <code className="mono">bash</code>) + servidores MCP configurables y prompts internos editables.
+                    Herramientas nativas (<code className="mono">read</code>, <code className="mono">list_dir</code>,{' '}
+                    <code className="mono">glob</code>, <code className="mono">grep</code>, <code className="mono">edit</code>,{' '}
+                    <code className="mono">write</code>, <code className="mono">bash</code>), navegador integrado (<code className="mono">browser</code>),{' '}
+                    <code className="mono">skill</code> autocreables y servidores MCP configurables.
                   </div>
                 </div>
               ) : (
@@ -639,11 +892,25 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                       return (
                         <div key={idx} className="msg-bubble user">
                           <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4 }}>Tú</div>
-                          <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>
+                          {m.content && <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>}
+                          {m.images && m.images.length > 0 && (
+                            <div className="img-thumb-row">
+                              {m.images.map((im, imIdx) => (
+                                <img
+                                  key={imIdx}
+                                  src={im.url}
+                                  alt={im.filename || 'Imagen adjunta'}
+                                  className="img-thumb"
+                                  onClick={() => setLightboxUrl(im.url)}
+                                />
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )
                     }
                     if (m.role === 'tool') {
+                      const imgUrl = m.screenshot_url || m.images?.[0]?.url || ''
                       return (
                         <details
                           key={idx}
@@ -660,6 +927,16 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                           <pre className="mono" style={{ marginTop: 8, fontSize: 11.5, whiteSpace: 'pre-wrap', maxHeight: 260, overflowY: 'auto', color: 'var(--text-secondary)' }}>
                             {m.content}
                           </pre>
+                          {imgUrl && (
+                            <div className="img-thumb-row">
+                              <img
+                                src={imgUrl}
+                                alt={`Captura ${m.name}`}
+                                className="img-thumb"
+                                onClick={() => setLightboxUrl(imgUrl)}
+                              />
+                            </div>
+                          )}
                         </details>
                       )
                     }
@@ -676,7 +953,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                             </pre>
                           </details>
                         )}
-                        {m.content && <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>}
+                        {m.content && <MarkdownView text={m.content} />}
                         {m.tool_calls && m.tool_calls.length > 0 && (
                           <div className="chip-row" style={{ marginTop: 6 }}>
                             {m.tool_calls.map((tc) => (
@@ -710,6 +987,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                       )
                     }
                     if (item.kind === 'tool_result') {
+                      const imgUrl = item.screenshot_url || item.images?.[0]?.url || ''
                       return (
                         <details key={i} open style={{ border: `1px solid ${item.ok ? 'var(--emerald)' : 'var(--rose)'}`, borderRadius: 8, padding: '6px 10px' }}>
                           <summary className="mono" style={{ fontSize: 11.5, color: item.ok ? 'var(--emerald)' : 'var(--rose)' }}>
@@ -718,7 +996,24 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                           <pre className="mono" style={{ fontSize: 11.5, whiteSpace: 'pre-wrap', maxHeight: 220, overflowY: 'auto', marginTop: 6 }}>
                             {item.text}
                           </pre>
+                          {imgUrl && (
+                            <div className="img-thumb-row">
+                              <img
+                                src={imgUrl}
+                                alt={`Captura ${item.title}`}
+                                className="img-thumb"
+                                onClick={() => setLightboxUrl(imgUrl)}
+                              />
+                            </div>
+                          )}
                         </details>
+                      )
+                    }
+                    if (item.kind === 'info') {
+                      return (
+                        <div key={i} className="pill warn" style={{ alignSelf: 'flex-start' }}>
+                          {item.text}
+                        </div>
                       )
                     }
                     if (item.kind === 'error') {
@@ -729,11 +1024,70 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                       )
                     }
                     return (
-                      <div key={i} className="msg-bubble assistant" style={{ whiteSpace: 'pre-wrap' }}>
-                        {item.text}
+                      <div key={i} className="msg-bubble assistant">
+                        <MarkdownView text={item.text} />
                       </div>
                     )
                   })}
+
+                  {/* Interactive Permission Confirmation Card */}
+                  {pendingPermission && (
+                    <div className="perm-card">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <ShieldAlert size={16} color="var(--amber)" />
+                          <strong>Permiso requerido</strong>
+                          <span className="pill warn mono" style={{ fontSize: 11 }}>{pendingPermission.risk}</span>
+                          <span className="chip mono">{pendingPermission.tool_name}</span>
+                        </div>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          ámbito: {pendingPermission.scope_key}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 13 }}>{pendingPermission.summary}</div>
+                      <details>
+                        <summary className="mono" style={{ fontSize: 11.5, cursor: 'pointer', color: 'var(--text-secondary)' }}>
+                          Ver argumentos JSON
+                        </summary>
+                        <pre className="mono" style={{ fontSize: 11.5, marginTop: 6, whiteSpace: 'pre-wrap', maxHeight: 180, overflowY: 'auto' }}>
+                          {JSON.stringify(pendingPermission.arguments, null, 2)}
+                        </pre>
+                      </details>
+                      <input
+                        className="input"
+                        style={{ padding: '6px 9px', fontSize: 12 }}
+                        placeholder="Motivo opcional si deniegas (ej. 'usa list_dir en su lugar')..."
+                        value={denyReason}
+                        onChange={(e) => setDenyReason(e.target.value)}
+                      />
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button
+                          className="btn btn-sm btn-primary"
+                          type="button"
+                          disabled={resolvingPerm}
+                          onClick={() => handleRespondPermission('allow_once')}
+                        >
+                          Permitir esta vez
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          type="button"
+                          disabled={resolvingPerm}
+                          onClick={() => handleRespondPermission('allow_session')}
+                        >
+                          Permitir en esta sesión ({pendingPermission.scope_key})
+                        </button>
+                        <button
+                          className="btn btn-sm btn-danger"
+                          type="button"
+                          disabled={resolvingPerm}
+                          onClick={() => handleRespondPermission('deny')}
+                        >
+                          Denegar
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
               <div ref={bottomRef} />
@@ -847,13 +1201,59 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                   </span>
                 )}
               </div>
-              <div style={{ display: 'flex', gap: 10 }}>
+
+              {pendingImages.length > 0 && (
+                <div className="chip-row">
+                  {pendingImages.map((img, i) => (
+                    <div key={i} className="chip" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '3px 7px' }}>
+                      <img src={img.url} alt={img.filename || 'adjunto'} style={{ width: 22, height: 22, objectFit: 'cover', borderRadius: 4 }} />
+                      <span className="mono">{img.filename || 'imagen'}</span>
+                      <X
+                        size={11}
+                        onClick={() => setPendingImages((prev) => prev.filter((_, idx) => idx !== i))}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: 8, alignItems: 'stretch' }}>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files || [])
+                    files.forEach(uploadImageFile)
+                    e.target.value = ''
+                  }}
+                />
+                <button
+                  className="btn"
+                  type="button"
+                  disabled={streaming}
+                  title="Adjuntar imagen (también puedes pegar con Ctrl+V)"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <ImagePlus size={15} color="var(--cyan)" />
+                </button>
                 <textarea
                   className="textarea"
                   rows={2}
-                  placeholder="Pide al agente leer archivos, editar código, ejecutar tests o usar MCPs... (Enter para enviar)"
+                  placeholder="Pide al agente leer archivos, editar código, navegar la web o usar skills/MCPs... (Enter para enviar, Ctrl+V para pegar imágenes)"
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
+                  onPaste={(e) => {
+                    const items = Array.from(e.clipboardData?.items || [])
+                    for (const it of items) {
+                      if (it.type.startsWith('image/')) {
+                        const f = it.getAsFile()
+                        if (f) uploadImageFile(f)
+                      }
+                    }
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault()
@@ -866,13 +1266,28 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                     <Square size={14} /> Detener
                   </button>
                 ) : (
-                  <button className="btn btn-primary" type="button" disabled={!endpointReady || !input.trim()} onClick={handleSend}>
+                  <button
+                    className="btn btn-primary"
+                    type="button"
+                    disabled={!endpointReady || (!input.trim() && pendingImages.length === 0)}
+                    onClick={handleSend}
+                  >
                     <Send size={14} /> Enviar
                   </button>
                 )}
               </div>
             </div>
           </div>
+
+          {/* Integrated Browser Split-Pane */}
+          {browserPanelOpen && (
+            <BrowserPanel
+              browserState={browserState}
+              onStateChange={(next) => setBrowserState(next)}
+              onOpenOptions={() => setSubTab('options')}
+              onClosePanel={() => setBrowserPanelOpen(false)}
+            />
+          )}
         </div>
       )}
 
@@ -1117,14 +1532,184 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
         </div>
       )}
 
-      {/* 3. MCPS Y HERRAMIENTAS */}
+      {/* 4. SKILLS TRANSPARENTES */}
+      {subTab === 'skills' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14, overflowY: 'auto' }}>
+          <div className="card">
+            <div className="card-header">
+              <div>
+                <h3 className="card-title">
+                  <BookOpen size={16} color="var(--cyan)" /> Skills reutilizables ({skills.length})
+                </h3>
+                <p className="section-subtitle">
+                  Archivos Markdown (<code className="mono">SKILL.md</code>) globales o de proyecto. El agente también puede crear y actualizar skills por sí mismo.
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  className="btn btn-sm"
+                  type="button"
+                  onClick={async () => setSkills(await api.agentListSkills(activeSession?.workspace || config?.workspace_dir))}
+                >
+                  <RefreshCw size={13} /> Recargar
+                </button>
+                <button className="btn btn-sm btn-primary" type="button" onClick={() => setNewSkillOpen((v) => !v)}>
+                  <Plus size={13} /> Crear nueva skill
+                </button>
+              </div>
+            </div>
+
+            {newSkillOpen && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}>
+                <div className="form-grid" style={{ gap: 10 }}>
+                  <div className="field">
+                    <label>Nombre (slug)</label>
+                    <input className="input mono" placeholder="pytest-fastapi" value={newSkillName} onChange={(e) => setNewSkillName(e.target.value)} />
+                  </div>
+                  <div className="field">
+                    <label>Ámbito</label>
+                    <select className="select" value={newSkillScope} onChange={(e) => setNewSkillScope(e.target.value as 'global' | 'workspace')}>
+                      <option value="global">Global (todas las sesiones)</option>
+                      <option value="workspace">Proyecto (.microharness/skills)</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label>Etiquetas (separadas por coma)</label>
+                    <input className="input mono" placeholder="testing, python" value={newSkillTags} onChange={(e) => setNewSkillTags(e.target.value)} />
+                  </div>
+                  <div className="field">
+                    <label>Descripción corta (cuándo usarla)</label>
+                    <input className="input" placeholder="Cómo ejecutar y depurar tests FastAPI..." value={newSkillDesc} onChange={(e) => setNewSkillDesc(e.target.value)} />
+                  </div>
+                </div>
+                <div className="field">
+                  <label>Instrucciones Markdown</label>
+                  <textarea
+                    className="textarea mono"
+                    rows={6}
+                    placeholder="## Pasos&#10;1. Ejecuta..."
+                    value={newSkillContent}
+                    onChange={(e) => setNewSkillContent(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button className="btn btn-sm btn-primary" type="button" disabled={!newSkillName.trim() || !newSkillContent.trim()} onClick={handleCreateSkill}>
+                    <Save size={13} /> Guardar skill
+                  </button>
+                  <button className="btn btn-sm" type="button" onClick={() => setNewSkillOpen(false)}>
+                    Cancelar
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {skills.length === 0 ? (
+            <div className="card" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+              Aún no hay skills creadas. Pulsa <strong>Crear nueva skill</strong> arriba o pide al agente en el chat que cree una skill para un flujo repetitivo.
+            </div>
+          ) : (
+            skills.map((sk) => (
+              <div className="card" key={`${sk.scope}:${sk.name}`}>
+                <div className="card-header">
+                  <div>
+                    <h3 className="card-title">
+                      <BookOpen size={15} color="var(--cyan)" />
+                      <span className="mono">{sk.name}</span>
+                      <span className={`pill ${sk.scope === 'workspace' ? 'violet' : 'info'}`} style={{ fontSize: 11 }}>
+                        {sk.scope}
+                      </span>
+                      {sk.tags.map((tag) => (
+                        <span key={tag} className="chip mono">{tag}</span>
+                      ))}
+                    </h3>
+                    <p className="section-subtitle">
+                      Archivo: <code className="mono">{sk.file_path}</code>
+                    </p>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
+                      <input
+                        type="checkbox"
+                        checked={sk.enabled}
+                        onChange={(e) => handleSaveSkillEntry({ ...sk, enabled: e.target.checked })}
+                      />
+                      <span>Activa</span>
+                    </label>
+                    <button
+                      className="btn btn-sm"
+                      type="button"
+                      onClick={() => {
+                        setInput((prev) => (prev ? `${prev}\nUsa la skill ${sk.name}: ` : `Usa la skill ${sk.name}: `))
+                        setSubTab('chat')
+                      }}
+                    >
+                      <Terminal size={12} /> Usar en chat
+                    </button>
+                    <button className="btn btn-sm btn-primary" type="button" onClick={() => handleSaveSkillEntry(sk)}>
+                      <Save size={12} /> Guardar
+                    </button>
+                    <button className="btn btn-sm btn-danger" type="button" onClick={() => handleDeleteSkillEntry(sk)}>
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                </div>
+                <div className="form-grid" style={{ gap: 10, marginBottom: 10 }}>
+                  <div className="field">
+                    <label>Descripción</label>
+                    <input
+                      className="input"
+                      value={sk.description}
+                      onChange={(e) =>
+                        setSkills((prev) =>
+                          prev.map((x) => (x.name === sk.name && x.scope === sk.scope ? { ...x, description: e.target.value } : x)),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Etiquetas (coma)</label>
+                    <input
+                      className="input mono"
+                      value={sk.tags.join(', ')}
+                      onChange={(e) =>
+                        setSkills((prev) =>
+                          prev.map((x) =>
+                            x.name === sk.name && x.scope === sk.scope
+                              ? { ...x, tags: e.target.value.split(',').map((t) => t.trim()).filter(Boolean) }
+                              : x,
+                          ),
+                        )
+                      }
+                    />
+                  </div>
+                </div>
+                <textarea
+                  className="textarea mono"
+                  rows={7}
+                  value={sk.content}
+                  onChange={(e) =>
+                    setSkills((prev) =>
+                      prev.map((x) => (x.name === sk.name && x.scope === sk.scope ? { ...x, content: e.target.value } : x)),
+                    )
+                  }
+                />
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* 5. MCPS Y HERRAMIENTAS */}
       {subTab === 'mcp' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14, overflowY: 'auto' }}>
           <div className="card">
             <div className="card-header">
               <div>
-                <h3 className="card-title">Herramientas activas ({toolsInfo?.total ?? 4})</h3>
-                <p className="section-subtitle">4 herramientas nativas esenciales + herramientas descubiertas en tus servidores MCP.</p>
+                <h3 className="card-title">Herramientas activas ({toolsInfo?.total ?? 9})</h3>
+                <p className="section-subtitle">
+                  Herramientas nativas esenciales + navegador integrado + gestor de skills + herramientas descubiertas en tus servidores MCP.
+                </p>
               </div>
               <button
                 className="btn btn-sm"
@@ -1137,6 +1722,16 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
               {(toolsInfo?.core_tools || []).map((t) => (
                 <span key={t.name} className="pill ok mono" title={t.description}>
                   core: {t.name}
+                </span>
+              ))}
+              {(toolsInfo?.skill_tools || []).map((t) => (
+                <span key={t.name} className="pill info mono" title={t.description}>
+                  skill: {t.name}
+                </span>
+              ))}
+              {(toolsInfo?.browser_tools || []).map((t) => (
+                <span key={t.name} className="pill warn mono" title={t.description}>
+                  browser: {t.name}
                 </span>
               ))}
               {(toolsInfo?.mcp_tools || []).map((t) => (
@@ -1380,24 +1975,77 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                 onChange={(e) => setConfig({ ...config, model_override: e.target.value })}
               />
             </div>
+            <div className="field">
+              <label>Modo de permisos por defecto</label>
+              <select
+                className="select"
+                value={config.permission_mode}
+                onChange={(e) => setConfig({ ...config, permission_mode: e.target.value as PermissionMode })}
+              >
+                <option value="strict">Estricto (pedir permiso por acción)</option>
+                <option value="balanced">Laxo (lecturas automáticas, pedir cambios/ejecución)</option>
+                <option value="allow_all">Todo permitido (autónomo)</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>Ruta ejecutable Chrome/Edge/Chromium (opcional)</label>
+              <input
+                className="input mono"
+                placeholder="Auto-detectar del sistema"
+                value={config.browser_executable || ''}
+                onChange={(e) => setConfig({ ...config, browser_executable: e.target.value })}
+              />
+            </div>
           </div>
 
-          <div style={{ display: 'flex', gap: 20, marginTop: 14 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10, marginTop: 14 }}>
             <label className="toggle-row" style={{ gap: 8 }}>
+              <span>Herramientas core (`read`, `list_dir`, `glob`, `grep`, `write`, `edit`, `bash`)</span>
               <input
                 type="checkbox"
                 checked={config.enable_core_tools}
                 onChange={(e) => setConfig({ ...config, enable_core_tools: e.target.checked })}
               />
-              <span>Habilitar herramientas core (`read`, `write`, `edit`, `bash`)</span>
             </label>
             <label className="toggle-row" style={{ gap: 8 }}>
+              <span>Habilitar Skills (`skill` tool + catálogo)</span>
+              <input
+                type="checkbox"
+                checked={config.enable_skills}
+                onChange={(e) => setConfig({ ...config, enable_skills: e.target.checked })}
+              />
+            </label>
+            <label className="toggle-row" style={{ gap: 8 }}>
+              <span>Habilitar Navegador nativo (`browser` CDP)</span>
+              <input
+                type="checkbox"
+                checked={config.enable_browser}
+                onChange={(e) => setConfig({ ...config, enable_browser: e.target.checked })}
+              />
+            </label>
+            <label className="toggle-row" style={{ gap: 8 }}>
+              <span>Navegador en segundo plano (headless)</span>
+              <input
+                type="checkbox"
+                checked={config.browser_headless}
+                onChange={(e) => setConfig({ ...config, browser_headless: e.target.checked })}
+              />
+            </label>
+            <label className="toggle-row" style={{ gap: 8 }}>
+              <span>Enviar capturas del navegador al modelo (multimodal)</span>
+              <input
+                type="checkbox"
+                checked={config.browser_send_images_to_llm}
+                onChange={(e) => setConfig({ ...config, browser_send_images_to_llm: e.target.checked })}
+              />
+            </label>
+            <label className="toggle-row" style={{ gap: 8 }}>
+              <span>Habilitar servidores MCP</span>
               <input
                 type="checkbox"
                 checked={config.enable_mcp}
                 onChange={(e) => setConfig({ ...config, enable_mcp: e.target.checked })}
               />
-              <span>Habilitar servidores MCP</span>
             </label>
           </div>
 
@@ -1539,6 +2187,21 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
               <pre className="mono" style={{ whiteSpace: 'pre-wrap', fontSize: 12, maxHeight: '65vh', overflowY: 'auto' }}>
                 {renderedPrompt.rendered}
               </pre>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Lightbox de Captura / Imagen */}
+      {lightboxUrl && (
+        <div className="modal-backdrop" onClick={() => setLightboxUrl('')}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 1020 }}>
+            <div className="card-header" style={{ padding: '12px 16px', borderBottom: '1px solid var(--border-subtle)' }}>
+              <h3 className="card-title">Vista ampliada</h3>
+              <button className="btn btn-sm" onClick={() => setLightboxUrl('')}>Cerrar</button>
+            </div>
+            <div className="modal-body" style={{ alignItems: 'center', overflowY: 'auto' }}>
+              <img src={lightboxUrl} alt="Vista ampliada" style={{ maxWidth: '100%', maxHeight: '75vh', borderRadius: 8 }} />
             </div>
           </div>
         </div>

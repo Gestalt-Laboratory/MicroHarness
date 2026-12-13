@@ -136,6 +136,20 @@ class SessionStore:
             self._write_session_locked(session)
         return session
 
+    def rename_session(self, session_id: str, title: str) -> Optional[AgentSession]:
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("El título de la sesión no puede estar vacío")
+        with self._lock:
+            p = self._file_for(session_id)
+            sess = self._read_session_file(p)
+            if sess is None:
+                return None
+            sess.title = clean_title[:120]
+            sess.updated_at = time.time()
+            self._write_session_locked(sess)
+            return sess
+
     def delete_session(self, session_id: str) -> bool:
         with self._lock:
             p = self._file_for(session_id)

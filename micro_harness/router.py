@@ -1,15 +1,21 @@
-"""FastAPI router exposing micro_harness (prompts, MCP, sessions, streaming run)."""
+"""FastAPI router exposing micro_harness (prompts, skills, permissions, browser, MCP, sessions, streaming run)."""
 from __future__ import annotations
 
+import base64
 import json
+import re
+import uuid
+from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
 
+from micro_harness.browser import BROWSER_TOOL_SCHEMA
 from micro_harness.engine import AgentConfig, AgentHarness, EndpointInfo
 from micro_harness.mcp_client import MCPServerConfig
+from micro_harness.permissions import PermissionDecision
 from micro_harness.providers import (
     detect_omnillm_server,
     get_provider_catalog,
@@ -17,7 +23,16 @@ from micro_harness.providers import (
     test_provider_connection,
 )
 from micro_harness.secrets import is_masked_or_empty
+from micro_harness.skills import SKILL_TOOL_SCHEMA, SkillScope
 from micro_harness.tools import CORE_TOOL_SCHEMAS
+
+_ALLOWED_UPLOAD_MIMES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
 
 class ProviderTestBody(BaseModel):
@@ -35,9 +50,56 @@ class CreateSessionBody(BaseModel):
     workspace: str = ""
 
 
+class RenameSessionBody(BaseModel):
+    title: str
+
+
 class RunTurnBody(BaseModel):
-    message: str
+    message: str = ""
     workspace: Optional[str] = None
+    images: list[dict[str, str]] = Field(default_factory=list)
+
+
+class PermissionRespondBody(BaseModel):
+    decision: PermissionDecision
+    reason: str = ""
+
+
+class SkillSaveBody(BaseModel):
+    description: str = ""
+    content: str
+    enabled: bool = True
+    tags: list[str] = Field(default_factory=list)
+    scope: SkillScope = "global"
+    workspace: str = ""
+
+
+class BrowserActionBody(BaseModel):
+    action: str
+    url: Optional[str] = None
+    ref: Optional[int] = None
+    selector: Optional[str] = None
+    x: Optional[float] = None
+    y: Optional[float] = None
+    text: Optional[str] = None
+    clear: Optional[bool] = None
+    submit: Optional[bool] = None
+    key: Optional[str] = None
+    direction: Optional[str] = None
+    amount: Optional[int] = None
+    seconds: Optional[float] = None
+    script: Optional[str] = None
+    annotate: Optional[bool] = None
+    full_page: Optional[bool] = None
+    subaction: Optional[str] = None
+    tab_index: Optional[int] = None
+    headless: Optional[bool] = None
+
+
+class UploadImageBody(BaseModel):
+    filename: str = "image.png"
+    data_base64: str
+    mime: str = "image/png"
 
 
 class WorkspaceTrustBody(BaseModel):
@@ -62,6 +124,9 @@ def create_agent_router(
         ep = harness.resolve_endpoint(base_ep)
         cfg = harness.get_config()
         servers = harness.mcp.list_servers()
+        ws_path = Path((cfg.workspace_dir or harness.default_workspace).strip()).expanduser()
+        skills = harness.skills.list_skills(ws_path) if cfg.enable_skills else []
+        bstate = harness.browser.get_state()
         return {
             "ready": ep.ready and bool(ep.base_url),
             "base_url": ep.base_url,
@@ -70,6 +135,10 @@ def create_agent_router(
             "reason": ep.reason,
             "workspace_dir": cfg.workspace_dir,
             "mcp_count": len([s for s in servers if s.enabled]),
+            "permission_mode": cfg.permission_mode,
+            "skills_count": len([s for s in skills if s.enabled]),
+            "browser_running": bool(bstate.get("running")),
+            "browser_url": str(bstate.get("url") or ""),
             "active_provider": ep.provider_id,
             "provider_name": ep.provider_name,
             "api_format": ep.api_format,
@@ -198,6 +267,8 @@ def create_agent_router(
     async def list_all_tools() -> dict[str, Any]:
         cfg = harness.get_config()
         core = CORE_TOOL_SCHEMAS if cfg.enable_core_tools else []
+        skill_tools = [SKILL_TOOL_SCHEMA] if cfg.enable_skills else []
+        browser_tools = [BROWSER_TOOL_SCHEMA] if cfg.enable_browser else []
         mcp_schemas, discovered, warnings = await harness.mcp.discover_all_tools() if cfg.enable_mcp else ([], [], [])
         return {
             "core_tools": [
@@ -208,10 +279,169 @@ def create_agent_router(
                 }
                 for t in core
             ],
+            "skill_tools": [
+                {
+                    "name": t["function"]["name"],
+                    "description": t["function"]["description"],
+                    "source": "skill",
+                }
+                for t in skill_tools
+            ],
+            "browser_tools": [
+                {
+                    "name": t["function"]["name"],
+                    "description": t["function"]["description"],
+                    "source": "browser",
+                }
+                for t in browser_tools
+            ],
             "mcp_tools": [t.model_dump(mode="json") for t in discovered],
             "warnings": warnings,
-            "total": len(core) + len(mcp_schemas),
+            "total": len(core) + len(skill_tools) + len(browser_tools) + len(mcp_schemas),
         }
+
+    @router.get("/permissions/pending")
+    async def list_pending_permissions(session_id: Optional[str] = Query(default=None)) -> list[dict[str, Any]]:
+        return harness.permissions.list_pending(session_id=session_id)
+
+    @router.post("/permissions/{request_id}/respond")
+    async def respond_permission(request_id: str, body: PermissionRespondBody) -> dict[str, bool]:
+        ok = harness.permissions.resolve(request_id, body.decision, body.reason)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Solicitud de permiso no encontrada o ya resuelta")
+        return {"resolved": True}
+
+    @router.get("/sessions/{session_id}/permissions")
+    async def get_session_permissions(session_id: str) -> dict[str, list[str]]:
+        return {"allows": harness.permissions.get_session_allows(session_id)}
+
+    @router.delete("/sessions/{session_id}/permissions")
+    async def clear_session_permissions(session_id: str) -> dict[str, bool]:
+        harness.permissions.clear_session_allows(session_id)
+        return {"cleared": True}
+
+    def _resolve_ws(workspace: Optional[str]) -> Path:
+        cfg = harness.get_config()
+        raw = (workspace or cfg.workspace_dir or harness.default_workspace).strip()
+        return Path(raw).expanduser()
+
+    @router.get("/skills")
+    async def list_skills(workspace: Optional[str] = Query(default=None)) -> list[dict[str, Any]]:
+        ws_path = _resolve_ws(workspace)
+        return [s.model_dump(mode="json") for s in harness.skills.list_skills(ws_path)]
+
+    @router.get("/skills/{name}")
+    async def get_skill(
+        name: str,
+        workspace: Optional[str] = Query(default=None),
+        scope: Optional[SkillScope] = Query(default=None),
+    ) -> dict[str, Any]:
+        ws_path = _resolve_ws(workspace)
+        try:
+            entry = harness.skills.get_skill(name, workspace=ws_path, scope=scope)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Skill no encontrada: {name}")
+        return entry.model_dump(mode="json")
+
+    @router.put("/skills/{name}")
+    async def save_skill(name: str, body: SkillSaveBody) -> dict[str, Any]:
+        ws_path = _resolve_ws(body.workspace or None)
+        try:
+            saved = harness.skills.save_skill(
+                name=name,
+                description=body.description,
+                content=body.content,
+                enabled=body.enabled,
+                tags=body.tags,
+                scope=body.scope,
+                workspace=ws_path,
+            )
+            return saved.model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/skills/{name}")
+    async def delete_skill(
+        name: str,
+        scope: SkillScope = Query(default="global"),
+        workspace: str = Query(default=""),
+    ) -> dict[str, bool]:
+        ws_path = _resolve_ws(workspace or None)
+        try:
+            deleted = harness.skills.delete_skill(name, scope=scope, workspace=ws_path)
+            return {"deleted": deleted}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/browser/state")
+    async def get_browser_state() -> dict[str, Any]:
+        return harness.browser.get_state()
+
+    @router.post("/browser/action")
+    async def run_browser_action(body: BrowserActionBody) -> dict[str, Any]:
+        cfg = harness.get_config()
+        args = body.model_dump(exclude_none=True)
+        res = await harness.browser.execute_action(
+            args,
+            headless_default=cfg.browser_headless,
+            custom_binary=cfg.browser_executable,
+        )
+        return {
+            "ok": res.ok,
+            "output": res.output,
+            "screenshot_url": res.screenshot_url,
+            "state": res.state,
+        }
+
+    @router.get("/browser/screenshots/{filename}")
+    async def get_browser_screenshot(filename: str):
+        path = harness.browser.resolve_screenshot_path(filename)
+        if path is None:
+            raise HTTPException(status_code=404, detail="Captura no encontrada")
+        return FileResponse(path, media_type="image/png")
+
+    @router.post("/uploads")
+    async def upload_image(body: UploadImageBody) -> dict[str, str]:
+        mime = body.mime.strip().lower()
+        raw_b64 = body.data_base64.strip()
+        if raw_b64.startswith("data:") and ";base64," in raw_b64:
+            hdr, raw_b64 = raw_b64.split(";base64,", 1)
+            mime = hdr[5:].strip().lower() or mime
+        ext = _ALLOWED_UPLOAD_MIMES.get(mime)
+        if ext is None:
+            raise HTTPException(status_code=400, detail=f"Formato de imagen no soportado: {mime}")
+        try:
+            data = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Base64 inválido") from exc
+        if not data or len(data) > _MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=400, detail="Imagen vacía o supera el límite de 10 MiB")
+
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(body.filename or "image").stem).strip("_")[:32] or "img"
+        fname = f"{uuid.uuid4().hex[:10]}_{stem}{ext}"
+        root = harness.uploads_dir.resolve()
+        dest = (root / fname).resolve()
+        if not dest.is_relative_to(root):
+            raise HTTPException(status_code=400, detail="Nombre de archivo inválido")
+        dest.write_bytes(data)
+        return {
+            "filename": fname,
+            "path": str(dest),
+            "url": f"/api/agent/uploads/{fname}",
+            "mime": mime,
+        }
+
+    @router.get("/uploads/{filename}")
+    async def get_uploaded_image(filename: str):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", filename):
+            raise HTTPException(status_code=404, detail="Archivo no encontrado")
+        root = harness.uploads_dir.resolve()
+        target = (root / filename).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Archivo no encontrado")
+        return FileResponse(target)
 
     @router.get("/sessions")
     async def list_sessions() -> list[dict[str, Any]]:
@@ -227,6 +457,16 @@ def create_agent_router(
     @router.get("/sessions/{session_id}")
     async def get_session(session_id: str) -> dict[str, Any]:
         sess = harness.sessions.get_session(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Sesión no encontrada")
+        return sess.model_dump(mode="json")
+
+    @router.patch("/sessions/{session_id}")
+    async def rename_session(session_id: str, body: RenameSessionBody) -> dict[str, Any]:
+        try:
+            sess = harness.sessions.rename_session(session_id, body.title)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if sess is None:
             raise HTTPException(status_code=404, detail="Sesión no encontrada")
         return sess.model_dump(mode="json")
@@ -251,7 +491,7 @@ def create_agent_router(
 
     @router.post("/sessions/{session_id}/run")
     async def run_agent_turn(session_id: str, body: RunTurnBody):
-        if not body.message.strip():
+        if not body.message.strip() and not body.images:
             raise HTTPException(status_code=400, detail="Mensaje vacío")
         if harness.sessions.get_session(session_id) is None:
             raise HTTPException(status_code=404, detail="Sesión no encontrada")
@@ -262,6 +502,7 @@ def create_agent_router(
                 user_message=body.message,
                 endpoint_info=endpoint_provider(),
                 workspace_override=body.workspace,
+                images=body.images or None,
             ):
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
             yield "data: [DONE]\n\n"

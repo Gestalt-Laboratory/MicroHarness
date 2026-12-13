@@ -2,23 +2,41 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import mimetypes
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Literal, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Optional
 
 import httpx
 from pydantic import BaseModel, Field
 
+from micro_harness.browser import BROWSER_TOOL_SCHEMA, NativeBrowserManager
 from micro_harness.mcp_client import MCPManager
+from micro_harness.permissions import (
+    PermissionDecision,
+    PermissionManager,
+    PermissionMode,
+    classify_tool_action,
+)
 from micro_harness.prompts import PromptStore, find_project_instruction_files
 from micro_harness.providers import ProviderUserConfig, get_provider_info
 from micro_harness.secrets import CLEAR_SECRET_SENTINEL, SecretStore, is_masked_or_empty, mask_secret
 from micro_harness.sessions import AgentSession, SessionStore
-from micro_harness.tools import CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
+from micro_harness.skills import SKILL_TOOL_SCHEMA, SkillStore, execute_skill_tool
+from micro_harness.tools import CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
+
+
+class LLMHTTPError(RuntimeError):
+    """HTTP error returned by the LLM endpoint."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @dataclass
@@ -46,6 +64,12 @@ class AgentConfig(BaseModel):
     max_tokens: int = 8192
     enable_core_tools: bool = True
     enable_mcp: bool = True
+    enable_skills: bool = True
+    enable_browser: bool = True
+    permission_mode: PermissionMode = "balanced"
+    browser_headless: bool = True
+    browser_send_images_to_llm: bool = True
+    browser_executable: str = ""
     active_provider: str = "omnillm"
     provider_configs: dict[str, ProviderUserConfig] = Field(default_factory=dict)
     base_url_override: str = ""
@@ -74,8 +98,13 @@ class AgentHarness:
         self.config_file = self.agent_dir / "config.json"
         self.default_workspace = str(default_workspace or Path.cwd())
         self.prompts = PromptStore(self.agent_dir)
+        self.skills = SkillStore(self.agent_dir)
         self.mcp = MCPManager(self.agent_dir)
         self.sessions = SessionStore(self.agent_dir)
+        self.permissions = PermissionManager()
+        self.browser = NativeBrowserManager(self.agent_dir)
+        self.uploads_dir = self.agent_dir / "uploads"
+        self.uploads_dir.mkdir(parents=True, exist_ok=True)
         self._on_progress = on_progress
         self._on_complete = on_complete
         self._lock = threading.Lock()
@@ -95,6 +124,9 @@ class AgentHarness:
             json.dumps(scrubbed.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
+
+    async def close(self) -> None:
+        await self.browser.close()
 
     def _load_config(self) -> AgentConfig:
         if self.config_file.exists():
@@ -268,6 +300,10 @@ class AgentHarness:
         warnings: list[str] = []
         if cfg.enable_core_tools:
             schemas.extend(CORE_TOOL_SCHEMAS)
+        if cfg.enable_skills:
+            schemas.append(SKILL_TOOL_SCHEMA)
+        if cfg.enable_browser:
+            schemas.append(BROWSER_TOOL_SCHEMA)
         if cfg.enable_mcp:
             mcp_schemas, _, mcp_errors = await self.mcp.discover_all_tools()
             schemas.extend(mcp_schemas)
@@ -329,38 +365,35 @@ class AgentHarness:
             return tool_name in self._session_allowed_tools.get(session_id, set())
 
     def list_pending_approvals(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return [dict(v) for v in self._pending_approval_meta.values()]
+        return [
+            {**p, "approval_id": p["request_id"], "tool": p["tool_name"]}
+            for p in self.permissions.list_pending()
+        ]
 
     def resolve_approval(
         self,
         approval_id: str,
         decision: Literal["deny", "allow_once", "allow_session", "allow_always"],
     ) -> bool:
-        with self._lock:
-            fut = self._pending_approvals.get(approval_id)
-            meta = self._pending_approval_meta.get(approval_id)
-        if fut is None or meta is None:
+        pending = self.permissions.get_pending(approval_id)
+        if pending is None:
             return False
 
-        session_id = str(meta.get("session_id") or "")
-        tool_name = str(meta.get("tool") or "")
-        if decision == "allow_session" and session_id and tool_name:
-            with self._lock:
-                self._session_allowed_tools.setdefault(session_id, set()).add(tool_name)
-        elif decision == "allow_always" and tool_name in ("bash", "write", "edit"):
-            cfg = self.get_config()
-            cfg.tool_approvals[tool_name] = "allow"
-            self.save_config(cfg)
-
-        if not fut.done():
-            fut.set_result(decision)
-        return True
+        tool_name = pending.tool_name
+        if decision == "allow_always":
+            if tool_name in ("bash", "write", "edit"):
+                cfg = self.get_config()
+                cfg.tool_approvals[tool_name] = "allow"
+                self.save_config(cfg)
+            return self.permissions.resolve(approval_id, "allow_session", "")
+        return self.permissions.resolve(approval_id, decision, "")
 
     async def preview_system_prompt(self, workspace: Optional[str] = None) -> tuple[str, list[dict[str, Any]], list[str]]:
         cfg = self.get_config()
         ws = (workspace or cfg.workspace_dir or self.default_workspace).strip()
+        ws_path = Path(ws).expanduser()
         tools, warnings = await self.collect_tools()
+        skills_catalog = self.skills.render_catalog(ws_path) if cfg.enable_skills else ""
         trust = self.get_workspace_trust(ws)
         if trust["requires_confirmation"]:
             warnings.append(
@@ -370,32 +403,72 @@ class AgentHarness:
             workspace=ws,
             tools_summary=describe_tools(tools),
             extra_note=cfg.extra_system_note,
+            skills_catalog=skills_catalog,
             include_project_instructions=bool(trust["trusted"]),
         )
         return rendered, tools, warnings
 
     def abort(self, session_id: str) -> bool:
+        cancelled = self.permissions.cancel_session(session_id)
         ev = self._abort_events.get(session_id)
         if ev is not None:
             ev.set()
             return True
-        return False
+        return cancelled > 0
 
     @staticmethod
-    def _sanitize_history_for_api(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _load_image_b64(img: dict[str, Any]) -> Optional[tuple[str, str]]:
+        raw_path = str(img.get("path") or "").strip()
+        if not raw_path:
+            return None
+        p = Path(raw_path)
+        if not p.exists() or not p.is_file():
+            return None
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            return None
+        mime = str(img.get("mime") or "").strip() or (mimetypes.guess_type(str(p))[0] or "image/png")
+        return mime, base64.b64encode(raw).decode("ascii")
+
+    @staticmethod
+    def _recent_tool_image_indices(messages: list[dict[str, Any]], max_images: int = 2) -> set[int]:
+        idxs = [
+            i
+            for i, m in enumerate(messages)
+            if m.get("role") == "tool" and isinstance(m.get("images"), list) and len(m["images"]) > 0
+        ]
+        return set(idxs[-max_images:])
+
+    @classmethod
+    def _sanitize_history_for_api(
+        cls,
+        messages: list[dict[str, Any]],
+        include_user_images: bool = True,
+        include_tool_images: bool = True,
+    ) -> tuple[list[dict[str, Any]], bool]:
         out: list[dict[str, Any]] = []
-        for m in messages:
+        used_images = False
+        recent_tool_imgs = cls._recent_tool_image_indices(messages) if include_tool_images else set()
+        pending_tool_img_parts: list[dict[str, Any]] = []
+
+        def flush_tool_images() -> None:
+            nonlocal pending_tool_img_parts
+            if pending_tool_img_parts:
+                out.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "[Captura visual del navegador]"},
+                            *pending_tool_img_parts,
+                        ],
+                    }
+                )
+                pending_tool_img_parts = []
+
+        for idx, m in enumerate(messages):
             role = m.get("role")
-            if role == "user":
-                out.append({"role": "user", "content": m.get("content", "")})
-            elif role == "assistant":
-                item: dict[str, Any] = {"role": "assistant", "content": m.get("content", "")}
-                if m.get("tool_calls"):
-                    item["tool_calls"] = m["tool_calls"]
-                    if not item["content"]:
-                        item["content"] = None
-                out.append(item)
-            elif role == "tool":
+            if role == "tool":
                 out.append(
                     {
                         "role": "tool",
@@ -404,12 +477,56 @@ class AgentHarness:
                         "content": m.get("content", ""),
                     }
                 )
-        return out
+                if idx in recent_tool_imgs:
+                    for img in m.get("images") or []:
+                        loaded = cls._load_image_b64(img)
+                        if loaded:
+                            mime, b64 = loaded
+                            pending_tool_img_parts.append(
+                                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+                            )
+                            used_images = True
+                continue
 
-    @staticmethod
-    def _sanitize_history_for_anthropic(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            flush_tool_images()
+            if role == "user":
+                text = str(m.get("content") or "")
+                imgs = m.get("images") if include_user_images else None
+                if isinstance(imgs, list) and imgs:
+                    parts: list[dict[str, Any]] = []
+                    if text:
+                        parts.append({"type": "text", "text": text})
+                    for img in imgs:
+                        loaded = cls._load_image_b64(img)
+                        if loaded:
+                            mime, b64 = loaded
+                            parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+                            used_images = True
+                    out.append({"role": "user", "content": parts if len(parts) > 1 or (parts and parts[0].get("type") == "image_url") else text})
+                else:
+                    out.append({"role": "user", "content": text})
+            elif role == "assistant":
+                item: dict[str, Any] = {"role": "assistant", "content": m.get("content", "")}
+                if m.get("tool_calls"):
+                    item["tool_calls"] = m["tool_calls"]
+                    if not item["content"]:
+                        item["content"] = None
+                out.append(item)
+
+        flush_tool_images()
+        return out, used_images
+
+    @classmethod
+    def _sanitize_history_for_anthropic(
+        cls,
+        messages: list[dict[str, Any]],
+        include_user_images: bool = True,
+        include_tool_images: bool = True,
+    ) -> tuple[list[dict[str, Any]], bool]:
         out: list[dict[str, Any]] = []
         pending_tool_results: list[dict[str, Any]] = []
+        used_images = False
+        recent_tool_imgs = cls._recent_tool_image_indices(messages) if include_tool_images else set()
 
         def flush_tools() -> None:
             nonlocal pending_tool_results
@@ -417,14 +534,31 @@ class AgentHarness:
                 out.append({"role": "user", "content": pending_tool_results})
                 pending_tool_results = []
 
-        for m in messages:
+        for idx, m in enumerate(messages):
             role = m.get("role")
             if role == "tool":
+                text_out = str(m.get("content") or "")
+                tr_content: Any = text_out
+                if idx in recent_tool_imgs and isinstance(m.get("images"), list):
+                    blocks_tr: list[dict[str, Any]] = [{"type": "text", "text": text_out}]
+                    for img in m["images"]:
+                        loaded = cls._load_image_b64(img)
+                        if loaded:
+                            mime, b64 = loaded
+                            blocks_tr.append(
+                                {
+                                    "type": "image",
+                                    "source": {"type": "base64", "media_type": mime, "data": b64},
+                                }
+                            )
+                            used_images = True
+                    if len(blocks_tr) > 1:
+                        tr_content = blocks_tr
                 pending_tool_results.append(
                     {
                         "type": "tool_result",
                         "tool_use_id": str(m.get("tool_call_id") or ""),
-                        "content": str(m.get("content") or ""),
+                        "content": tr_content,
                         "is_error": (m.get("ok") is False),
                     }
                 )
@@ -432,7 +566,26 @@ class AgentHarness:
 
             flush_tools()
             if role == "user":
-                out.append({"role": "user", "content": str(m.get("content") or "")})
+                text = str(m.get("content") or "")
+                imgs = m.get("images") if include_user_images else None
+                if isinstance(imgs, list) and imgs:
+                    blocks_u: list[dict[str, Any]] = []
+                    if text:
+                        blocks_u.append({"type": "text", "text": text})
+                    for img in imgs:
+                        loaded = cls._load_image_b64(img)
+                        if loaded:
+                            mime, b64 = loaded
+                            blocks_u.append(
+                                {
+                                    "type": "image",
+                                    "source": {"type": "base64", "media_type": mime, "data": b64},
+                                }
+                            )
+                            used_images = True
+                    out.append({"role": "user", "content": blocks_u or text})
+                else:
+                    out.append({"role": "user", "content": text})
             elif role == "assistant":
                 blocks: list[dict[str, Any]] = []
                 text = str(m.get("content") or "")
@@ -458,14 +611,14 @@ class AgentHarness:
                 out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
 
         flush_tools()
-        return out
+        return out, used_images
 
     async def _stream_anthropic_completion(
         self,
         client: httpx.AsyncClient,
         endpoint: EndpointInfo,
         system_prompt: str,
-        messages: list[dict[str, Any]],
+        api_messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         cfg: AgentConfig,
         abort_ev: asyncio.Event,
@@ -482,7 +635,7 @@ class AgentHarness:
         payload: dict[str, Any] = {
             "model": endpoint.model,
             "system": system_prompt,
-            "messages": self._sanitize_history_for_anthropic(messages),
+            "messages": api_messages,
             "max_tokens": cfg.max_tokens,
             "temperature": cfg.temperature,
             "stream": True,
@@ -510,7 +663,10 @@ class AgentHarness:
         async with client.stream("POST", url, json=payload, headers=headers) as resp:
             if resp.status_code >= 400:
                 err_bytes = await resp.aread()
-                raise RuntimeError(f"HTTP {resp.status_code} de Anthropic: {err_bytes.decode('utf-8', 'replace')}")
+                raise LLMHTTPError(
+                    resp.status_code,
+                    f"HTTP {resp.status_code} de Anthropic: {err_bytes.decode('utf-8', 'replace')}",
+                )
 
             async for raw_line in resp.aiter_lines():
                 if abort_ev.is_set():
@@ -636,7 +792,10 @@ class AgentHarness:
         async with client.stream("POST", url, json=payload, headers=headers) as resp:
             if resp.status_code >= 400:
                 err_bytes = await resp.aread()
-                raise RuntimeError(f"HTTP {resp.status_code} del modelo: {err_bytes.decode('utf-8', 'replace')}")
+                raise LLMHTTPError(
+                    resp.status_code,
+                    f"HTTP {resp.status_code} del modelo: {err_bytes.decode('utf-8', 'replace')}",
+                )
 
             ctype = resp.headers.get("content-type", "").lower()
             if "text/event-stream" not in ctype:
@@ -757,6 +916,8 @@ class AgentHarness:
         user_message: str,
         endpoint_info: EndpointInfo,
         workspace_override: Optional[str] = None,
+        images: Optional[list[dict[str, str]]] = None,
+        permission_callback: Optional[Callable[[dict[str, Any]], Awaitable[tuple[PermissionDecision, str]]]] = None,
     ) -> AsyncIterator[dict[str, Any]]:
         session = self.sessions.get_session(session_id)
         if session is None:
@@ -775,10 +936,14 @@ class AgentHarness:
         if session.title == "Nueva sesión" and user_message.strip():
             session.title = user_message.strip().splitlines()[0][:56]
 
-        session.messages.append({"role": "user", "content": user_message})
+        user_rec: dict[str, Any] = {"role": "user", "content": user_message}
+        if images:
+            user_rec["images"] = images
+        session.messages.append(user_rec)
         self.sessions.save_session(session)
 
         tools, mcp_warnings = await self.collect_tools()
+        skills_catalog = self.skills.render_catalog(ws_path) if cfg.enable_skills else ""
         trust_info = self.get_workspace_trust(str(ws_path))
         if trust_info["requires_confirmation"]:
             yield {"type": "workspace_trust_required", **trust_info}
@@ -787,6 +952,7 @@ class AgentHarness:
             workspace=str(ws_path),
             tools_summary=describe_tools(tools),
             extra_note=cfg.extra_system_note,
+            skills_catalog=skills_catalog,
             include_project_instructions=bool(trust_info["trusted"]),
         )
         yield {
@@ -803,6 +969,7 @@ class AgentHarness:
         total_output = 0
         last_ttft = 0.0
         last_tps = 0.0
+        multimodal_supported = True
 
         try:
             async with httpx.AsyncClient(timeout=None) as client:
@@ -814,33 +981,57 @@ class AgentHarness:
                     yield {"type": "step_start", "step": step, "max_steps": cfg.max_steps}
 
                     step_res: dict[str, Any] = {}
-                    if ep.api_format == "anthropic":
-                        stream_iter = self._stream_anthropic_completion(
-                            client, ep, system_prompt, session.messages, tools, cfg, abort_ev
-                        )
-                    else:
-                        api_messages = [
-                            {"role": "system", "content": system_prompt},
-                            *self._sanitize_history_for_api(session.messages),
-                        ]
-                        payload: dict[str, Any] = {
-                            "model": ep.model,
-                            "messages": api_messages,
-                            "stream": True,
-                            "stream_options": {"include_usage": True},
-                            "temperature": cfg.temperature,
-                            "max_tokens": cfg.max_tokens,
-                        }
-                        if tools:
-                            payload["tools"] = tools
-                            payload["tool_choice"] = "auto"
-                        stream_iter = self._stream_completion(client, ep, payload, abort_ev)
-
-                    async for ev in stream_iter:
-                        if ev.get("type") == "_step_complete":
-                            step_res = ev
+                    for attempt in range(2):
+                        include_user_imgs = multimodal_supported
+                        include_tool_imgs = multimodal_supported and cfg.browser_send_images_to_llm
+                        if ep.api_format == "anthropic":
+                            api_msgs, used_images = self._sanitize_history_for_anthropic(
+                                session.messages,
+                                include_user_images=include_user_imgs,
+                                include_tool_images=include_tool_imgs,
+                            )
+                            stream_iter = self._stream_anthropic_completion(
+                                client, ep, system_prompt, api_msgs, tools, cfg, abort_ev
+                            )
                         else:
-                            yield ev
+                            sanitized, used_images = self._sanitize_history_for_api(
+                                session.messages,
+                                include_user_images=include_user_imgs,
+                                include_tool_images=include_tool_imgs,
+                            )
+                            api_messages = [
+                                {"role": "system", "content": system_prompt},
+                                *sanitized,
+                            ]
+                            payload: dict[str, Any] = {
+                                "model": ep.model,
+                                "messages": api_messages,
+                                "stream": True,
+                                "stream_options": {"include_usage": True},
+                                "temperature": cfg.temperature,
+                                "max_tokens": cfg.max_tokens,
+                            }
+                            if tools:
+                                payload["tools"] = tools
+                                payload["tool_choice"] = "auto"
+                            stream_iter = self._stream_completion(client, ep, payload, abort_ev)
+
+                        try:
+                            async for ev in stream_iter:
+                                if ev.get("type") == "_step_complete":
+                                    step_res = ev
+                                else:
+                                    yield ev
+                            break
+                        except LLMHTTPError as exc:
+                            if attempt == 0 and used_images and exc.status_code in (400, 415, 422):
+                                multimodal_supported = False
+                                yield {
+                                    "type": "info",
+                                    "message": "El modelo actual no aceptó imágenes; continuando en modo solo texto.",
+                                }
+                                continue
+                            raise
 
                     total_prompt += int(step_res.get("prompt_tokens") or 0)
                     total_output += int(step_res.get("output_tokens") or 0)
@@ -894,75 +1085,145 @@ class AgentHarness:
                             "arguments": parsed_args,
                         }
 
-                        if fn_name in ("read", "write", "edit", "bash"):
-                            approved = self.is_tool_approved(session_id, fn_name)
-                            if not approved:
-                                loop = asyncio.get_running_loop()
-                                approval_id = uuid.uuid4().hex[:12]
-                                fut: asyncio.Future[str] = loop.create_future()
-                                meta = {
-                                    "approval_id": approval_id,
+                        live_cfg = self.get_config()
+                        risk, scope_key, summary = classify_tool_action(fn_name, parsed_args)
+                        allowed = True
+                        deny_reason = ""
+                        needs_perm = self.permissions.needs_confirmation(
+                            live_cfg.permission_mode, session_id, risk, scope_key
+                        )
+                        if (
+                            needs_perm
+                            and live_cfg.permission_mode != "strict"
+                            and fn_name in ("bash", "write", "edit")
+                            and live_cfg.tool_approvals.get(fn_name) == "allow"
+                        ):
+                            needs_perm = False
+
+                        if needs_perm:
+                            if permission_callback is not None:
+                                req_payload = {
+                                    "request_id": f"cli_{tc_id or step}",
+                                    "session_id": session_id,
+                                    "tool_name": fn_name,
+                                    "arguments": parsed_args,
+                                    "risk": risk,
+                                    "scope_key": scope_key,
+                                    "summary": summary,
+                                }
+                                decision, deny_reason = await permission_callback(req_payload)
+                                if decision == "allow_session":
+                                    self.permissions.grant_session_allow(session_id, scope_key)
+                                allowed = decision in ("allow_once", "allow_session")
+                            else:
+                                req_info, fut = self.permissions.create_request(
+                                    session_id=session_id,
+                                    tool_name=fn_name,
+                                    arguments=parsed_args,
+                                    risk=risk,
+                                    scope_key=scope_key,
+                                    summary=summary,
+                                )
+                                yield {"type": "permission_request", **req_info}
+                                yield {
+                                    "type": "approval_required",
+                                    "approval_id": req_info["request_id"],
                                     "session_id": session_id,
                                     "tool": fn_name,
                                     "arguments": parsed_args,
+                                    "risk": risk,
+                                    "summary": summary,
                                 }
-                                with self._lock:
-                                    self._pending_approvals[approval_id] = fut
-                                    self._pending_approval_meta[approval_id] = meta
-
-                                yield {"type": "approval_required", **meta}
-
-                                decision = "deny"
-                                try:
-                                    abort_task = asyncio.create_task(abort_ev.wait())
-                                    done_tasks, pending_tasks = await asyncio.wait(
-                                        {fut, abort_task},
-                                        timeout=300.0,
-                                        return_when=asyncio.FIRST_COMPLETED,
-                                    )
-                                    for p in pending_tasks:
-                                        p.cancel()
-                                    if fut in done_tasks and not fut.cancelled():
-                                        decision = fut.result()
-                                finally:
-                                    with self._lock:
-                                        self._pending_approvals.pop(approval_id, None)
-                                        self._pending_approval_meta.pop(approval_id, None)
-
-                                approved = decision in ("allow_once", "allow_session", "allow_always")
-
-                            if approved:
-                                latest_cfg = self.get_config()
-                                ok, output = await execute_core_tool(
-                                    ws_path,
-                                    fn_name,
-                                    parsed_args,
-                                    allowed_paths=latest_cfg.allowed_paths,
+                                abort_task = asyncio.create_task(abort_ev.wait())
+                                _, pending_tasks = await asyncio.wait(
+                                    {fut, abort_task},
+                                    return_when=asyncio.FIRST_COMPLETED,
                                 )
-                            else:
-                                ok = False
-                                output = f"Ejecución de `{fn_name}` denegada por el usuario."
+                                for pt in pending_tasks:
+                                    pt.cancel()
+                                if abort_ev.is_set() and not fut.done():
+                                    self.permissions.cancel_session(session_id)
+                                    decision, deny_reason = "deny", "Ejecución detenida por el usuario."
+                                else:
+                                    decision, deny_reason = fut.result()
+                                yield {
+                                    "type": "permission_resolved",
+                                    "request_id": req_info["request_id"],
+                                    "decision": decision,
+                                    "reason": deny_reason,
+                                    "scope_key": scope_key,
+                                }
+                                allowed = decision in ("allow_once", "allow_session")
+
+                        tool_images: list[dict[str, str]] = []
+                        screenshot_url = ""
+
+                        if not allowed:
+                            ok = False
+                            output = f"Acción denegada por el usuario{f': {deny_reason}' if deny_reason else '.'}"
+                        elif fn_name in CORE_TOOL_NAMES:
+                            ok, output = await execute_core_tool(
+                                ws_path,
+                                fn_name,
+                                parsed_args,
+                                allowed_paths=live_cfg.allowed_paths,
+                            )
+                        elif fn_name == "skill":
+                            ok, output = await execute_skill_tool(self.skills, ws_path, parsed_args)
+                            if ok and str(parsed_args.get("action") or "").lower() in ("create", "update", "delete"):
+                                system_prompt = self.prompts.render_system_prompt(
+                                    workspace=str(ws_path),
+                                    tools_summary=describe_tools(tools),
+                                    extra_note=live_cfg.extra_system_note,
+                                    skills_catalog=self.skills.render_catalog(ws_path) if live_cfg.enable_skills else "",
+                                    include_project_instructions=bool(trust_info["trusted"]),
+                                )
+                        elif fn_name == "browser":
+                            bres = await self.browser.execute_action(
+                                parsed_args,
+                                headless_default=live_cfg.browser_headless,
+                                custom_binary=live_cfg.browser_executable,
+                            )
+                            ok, output = bres.ok, bres.output
+                            screenshot_url = bres.screenshot_url
+                            if bres.state:
+                                yield {"type": "browser_update", "state": bres.state}
+                            if bres.attach_image and bres.screenshot_path:
+                                tool_images = [
+                                    {"path": bres.screenshot_path, "url": bres.screenshot_url, "mime": "image/png"}
+                                ]
                         else:
                             ok, output = await self.mcp.call_tool(fn_name, parsed_args)
 
-                        yield {
+                        tr_event: dict[str, Any] = {
                             "type": "tool_result",
                             "tool_call_id": tc_id,
                             "name": fn_name,
                             "ok": ok,
                             "output": output,
                         }
+                        if screenshot_url:
+                            tr_event["screenshot_url"] = screenshot_url
+                        if tool_images:
+                            tr_event["images"] = tool_images
+                        yield tr_event
 
-                        session.messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc_id,
-                                "name": fn_name,
-                                "ok": ok,
-                                "content": output,
-                            }
-                        )
+                        tool_rec: dict[str, Any] = {
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "name": fn_name,
+                            "ok": ok,
+                            "content": output,
+                        }
+                        if screenshot_url:
+                            tool_rec["screenshot_url"] = screenshot_url
+                        if tool_images:
+                            tool_rec["images"] = tool_images
+                        session.messages.append(tool_rec)
                         self.sessions.save_session(session)
+
+                        if abort_ev.is_set():
+                            break
                 else:
                     yield {
                         "type": "error",
@@ -971,6 +1232,7 @@ class AgentHarness:
         except Exception as exc:
             yield {"type": "error", "error": str(exc)}
         finally:
+            self.permissions.cancel_session(session_id)
             self._abort_events.pop(session_id, None)
 
         yield {
