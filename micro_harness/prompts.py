@@ -17,7 +17,7 @@ Contexto del entorno:
 - Fecha actual: `{{date}}`
 
 Reglas fundamentales:
-1. Antes de editar o afirmar cómo funciona un archivo, léelo con `read` o inspecciónalo con `bash`.
+1. Antes de editar o afirmar cómo funciona un archivo, léelo con `read` o inspecciónalo con `list_dir` / `glob` / `grep`.
 2. Nunca inventes rutas, símbolos, salidas ni resultados de pruebas que no hayas ejecutado tú mismo.
 3. Haz cambios mínimos, limpios y verifica siempre ejecutando el comando o test pertinente cuando modifiques código.
 4. Responde de forma clara y concisa en el idioma del usuario.
@@ -26,13 +26,16 @@ Herramientas disponibles:
 {{tools}}
 
 {{tool_guidelines}}
+
+{{skills}}
 {{project_instructions}}"""
 
 DEFAULT_TOOL_GUIDELINES = """Directrices de uso de herramientas:
-- Usa `read` para inspeccionar archivos concretos (con `offset` y `limit` si son grandes).
-- Usa `edit` para modificaciones puntuales manteniendo `old_text` exacto y único.
-- Usa `write` para crear archivos nuevos o reemplazar archivos completos pequeños.
-- Usa `bash` para buscar (`rg`, `grep`, `Select-String`, `dir`/`ls`), ejecutar tests, builds o scripts."""
+- Exploración y lectura: usa `list_dir`, `glob`, `grep` y `read` (con `offset`/`limit` si es grande) antes de modificar nada.
+- Edición: usa `edit` para cambios puntuales (`old_text` exacto y único) y `write` para archivos nuevos o completos.
+- Terminal: usa `bash` para ejecutar tests, builds, git o scripts cuando haga falta.
+- Navegador nativo (`browser`): flujo recomendado `open(url)` -> `snapshot()` (elementos indexados `[1]`, `[2]`...) -> `click(ref=...)` / `type(ref=..., text=..., submit=true)` / `screenshot(annotate=true)` para inspección visual.
+- Skills (`skill`): consulta `skill(action='read', name=...)` cuando aplique una skill existente y usa `skill(action='create', ...)` para guardar flujos reutilizables en Markdown."""
 
 DEFAULT_COMPACTION_PROMPT = """Resume esta conversación de forma densa y estructurada para continuar trabajando sin perder contexto.
 Incluye obligatoriamente:
@@ -45,7 +48,7 @@ Responde únicamente con el resumen en Markdown claro y conciso."""
 
 
 BUILTIN_PROMPTS: dict[str, tuple[str, str]] = {
-    "system": ("Prompt principal del sistema (admite {{workspace}}, {{os}}, {{date}}, {{tools}}, {{tool_guidelines}}, {{project_instructions}})", DEFAULT_SYSTEM_PROMPT),
+    "system": ("Prompt principal del sistema (admite {{workspace}}, {{os}}, {{date}}, {{tools}}, {{tool_guidelines}}, {{skills}}, {{project_instructions}})", DEFAULT_SYSTEM_PROMPT),
     "tool_guidelines": ("Guía de comportamiento para las herramientas (insertada en {{tool_guidelines}})", DEFAULT_TOOL_GUIDELINES),
     "compaction": ("Instrucción usada al compactar sesiones largas", DEFAULT_COMPACTION_PROMPT),
 }
@@ -155,6 +158,7 @@ class PromptStore:
         workspace: str,
         tools_summary: str,
         extra_note: str = "",
+        skills_catalog: str = "",
         include_project_instructions: bool = True,
     ) -> str:
         ws_path = Path(workspace).expanduser()
@@ -165,16 +169,21 @@ class PromptStore:
             if (include_project_instructions and ws_path.exists())
             else ""
         )
+        skills_text = skills_catalog.strip()
 
+        has_skills_slot = "{{skills}}" in system_tpl
         rendered = (
             system_tpl.replace("{{workspace}}", str(ws_path))
             .replace("{{os}}", platform.platform())
             .replace("{{date}}", date.today().isoformat())
             .replace("{{tools}}", tools_summary.strip() or "(ninguna)")
             .replace("{{tool_guidelines}}", guidelines)
+            .replace("{{skills}}", skills_text)
             .replace("{{project_instructions}}", project_instr)
         ).strip()
 
+        if not has_skills_slot and skills_text:
+            rendered = f"{rendered}\n\n{skills_text}"
         if extra_note.strip():
             rendered = f"{rendered}\n\n{extra_note.strip()}"
         return rendered

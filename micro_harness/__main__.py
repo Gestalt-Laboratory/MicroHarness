@@ -81,6 +81,7 @@ def build_standalone_app(
         try:
             yield
         finally:
+            await harness.close()
             await updater.stop()
 
     app = FastAPI(title="MicroHarness Standalone", version=MH_APP_VERSION, lifespan=lifespan)
@@ -225,47 +226,95 @@ async def run_interactive_cli(
 
     print(f"MicroHarness — tu harness ligero y transparente -> {base_url} [{model}]")
     print(f"Workspace: {workspace} | Config/Prompts: {agent_dir}")
-    print("Comandos: /prompts | /mcp | /compact | /exit\n")
+    print(f"Modo de permisos: {harness.get_config().permission_mode}")
+    print("Comandos: /mode <strict|balanced|allow_all> | /skills | /browser | /prompts | /mcp | /compact | /exit\n")
 
-    while True:
-        try:
-            user_input = input("tu> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        if not user_input:
-            continue
-        if user_input in ("/exit", "/quit"):
-            break
-        if user_input == "/prompts":
-            for p in harness.prompts.list_prompts():
-                print(f"- {p.name}: {p.file_path} (custom={p.is_customized})")
-            continue
-        if user_input == "/mcp":
-            schemas, discovered, errs = await harness.mcp.discover_all_tools()
-            print(f"MCP tools ({len(schemas)}): {[t.qualified_name for t in discovered]}")
-            for e in errs:
-                print(f"WARN: {e}")
-            continue
-        if user_input == "/compact":
-            await harness.compact_session(session.id, ep)
-            print("[Sesión compactada]\n")
-            continue
+    async def _cli_permission_prompt(req: dict[str, Any]) -> tuple[str, str]:
+        print(f"\n[PERMISO · {req.get('risk')}] {req.get('summary')}", flush=True)
+        ans = (await asyncio.to_thread(input, "Permitir? [s]í / [a] siempre en sesión / [n]o: ")).strip().lower()
+        if ans in ("s", "si", "sí", "y", "yes", ""):
+            return "allow_once", ""
+        if ans in ("a", "always", "sesion", "sesión"):
+            return "allow_session", ""
+        reason = (await asyncio.to_thread(input, "Motivo opcional: ")).strip()
+        return "deny", reason
 
-        async for ev in harness.run_turn(session.id, user_input, ep):
-            t = ev.get("type")
-            if t == "thinking_delta":
-                pass
-            elif t == "text_delta":
-                print(ev.get("delta", ""), end="", flush=True)
-            elif t == "tool_call":
-                print(f"\n[tool -> {ev.get('name')}] {ev.get('arguments')}", flush=True)
-            elif t == "tool_result":
-                preview = str(ev.get("output") or "")[:300]
-                print(f"[result ok={ev.get('ok')}] {preview}\n", flush=True)
-            elif t == "error":
-                print(f"\n[ERROR] {ev.get('error')}\n", flush=True)
-        print("\n")
+    try:
+        while True:
+            try:
+                user_input = input("tu> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not user_input:
+                continue
+            if user_input in ("/exit", "/quit"):
+                break
+            if user_input.startswith("/mode"):
+                parts = user_input.split(maxsplit=1)
+                cfg = harness.get_config()
+                if len(parts) == 1:
+                    print(f"Modo actual: {cfg.permission_mode} (strict | balanced | allow_all)\n")
+                    continue
+                target_mode = parts[1].strip().lower()
+                if target_mode not in ("strict", "balanced", "allow_all"):
+                    print("Modo inválido. Usa: strict, balanced o allow_all\n")
+                    continue
+                cfg.permission_mode = target_mode  # type: ignore[assignment]
+                harness.save_config(cfg)
+                print(f"Modo de permisos cambiado a: {target_mode}\n")
+                continue
+            if user_input == "/skills":
+                skills = harness.skills.list_skills(workspace)
+                if not skills:
+                    print("Sin skills guardadas.\n")
+                else:
+                    for sk in skills:
+                        print(f"- {sk.name} [{sk.scope}, enabled={sk.enabled}]: {sk.description} -> {sk.file_path}")
+                    print()
+                continue
+            if user_input == "/browser":
+                st = harness.browser.get_state()
+                print(f"Navegador: running={st['running']} headless={st['headless']} url={st['url'] or '-'}\n")
+                continue
+            if user_input == "/prompts":
+                for p in harness.prompts.list_prompts():
+                    print(f"- {p.name}: {p.file_path} (custom={p.is_customized})")
+                continue
+            if user_input == "/mcp":
+                schemas, discovered, errs = await harness.mcp.discover_all_tools()
+                print(f"MCP tools ({len(schemas)}): {[t.qualified_name for t in discovered]}")
+                for e in errs:
+                    print(f"WARN: {e}")
+                continue
+            if user_input == "/compact":
+                await harness.compact_session(session.id, ep)
+                print("[Sesión compactada]\n")
+                continue
+
+            async for ev in harness.run_turn(
+                session.id,
+                user_input,
+                ep,
+                permission_callback=_cli_permission_prompt,  # type: ignore[arg-type]
+            ):
+                t = ev.get("type")
+                if t == "thinking_delta":
+                    pass
+                elif t == "text_delta":
+                    print(ev.get("delta", ""), end="", flush=True)
+                elif t == "tool_call":
+                    print(f"\n[tool -> {ev.get('name')}] {ev.get('arguments')}", flush=True)
+                elif t == "tool_result":
+                    preview = str(ev.get("output") or "")[:300]
+                    print(f"[result ok={ev.get('ok')}] {preview}\n", flush=True)
+                elif t == "info":
+                    print(f"\n[INFO] {ev.get('message')}\n", flush=True)
+                elif t == "error":
+                    print(f"\n[ERROR] {ev.get('error')}\n", flush=True)
+            print("\n")
+    finally:
+        await harness.close()
 
 
 def main() -> None:

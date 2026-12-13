@@ -13,13 +13,16 @@
 
 ## Características principales
 
-- **4 herramientas nativas esenciales:** `read`, `write` (creación de carpetas), `edit` (reemplazo exacto con diff unificado) y `bash`.
+- **7 herramientas nativas esenciales:** `read`, `list_dir`, `glob`, `grep`, `write` (creación de carpetas), `edit` (reemplazo exacto con diff unificado) y `bash`.
+- **Sistema de permisos en 3 modos:** `Estricto` (pide confirmación por acción), `Laxo` (lecturas automáticas, confirmación en cambios, comandos, acciones web y MCPs) y `Todo permitido` (autónomo), con tarjetas interactivas en la UI y soporte en CLI (`/mode`).
+- **Navegador nativo integrado vía CDP (`browser`):** automatización ligera sobre Edge/Chrome/Chromium instalado (sin dependencias extra) con indexado *Set-of-Marks* (`[1]`, `[2]`...), capturas limpias/anotadas y panel lateral interactivo en vivo (URL, pestañas, clicks directos y ventana visible).
+- **Skills transparentes autocreables (`skill`):** habilidades reutilizables en Markdown (`SKILL.md`) globales (`~/.micro_harness/skills/`) y por proyecto (`.microharness/skills/`), editables desde la pestaña **Skills** e inyectadas en el catálogo del system prompt.
 - **Prompts internos 100% transparentes y editables:** `system.md`, `tool_guidelines.md` y `compaction.md` guardados en texto plano Markdown (`~/.micro_harness/prompts/`) con carga automática de `AGENTS.md` / `CLAUDE.md` y vista previa exacta del prompt que recibe el modelo.
 - **Soporte MCP nativo:** servidores **MCP** por `stdio` y `http` JSON-RPC 2.0 editables en tarjeta o JSON directo (`mcp_servers.json`).
 - **Servicio IA configurable (modelos cargados dinámicamente al conectar):**
   - **Locales:** **OmniLLm** (destacado con autodetección), **Ollama**, **llama.cpp**, **LM Studio**, **vLLM / SGLang**.
   - **Remotos / Cloud:** **GitHub Copilot / Models**, **Anthropic Claude** (API nativa `/v1/messages`), **Google Gemini**, **OpenAI**, **OpenRouter**, **OpenCode Go / Zen**, **DeepSeek**, **Groq**, **Mistral AI**, **xAI (Grok)**, **Together AI** y **Endpoint personalizado**.
-- **Sesiones JSONL y compactación:** historial persistente, streaming de pensamiento (`reasoning_content` / Anthropic `thinking_delta`), tool-calling y botón de abortar/compactar.
+- **Chat multimodal y sesiones JSONL:** renderizado Markdown con bloques copiables, adjuntar/pegar imágenes con fallback automático a texto si el modelo no soporta visión, streaming de pensamiento (`reasoning_content` / Anthropic `thinking_delta`), renombrado inline, compactación y botón de abortar.
 
 ---
 

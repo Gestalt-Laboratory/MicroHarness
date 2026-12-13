@@ -391,6 +391,60 @@ export interface AppModeInfo {
   version: string
 }
 
+export type PermissionMode = 'strict' | 'balanced' | 'allow_all'
+export type PermissionDecision = 'allow_once' | 'allow_session' | 'deny'
+
+export interface PermissionRequestEvent {
+  request_id: string
+  session_id: string
+  tool_name: string
+  arguments: Record<string, unknown>
+  risk: string
+  scope_key: string
+  summary: string
+  created_at: number
+}
+
+export interface SkillEntry {
+  name: string
+  description: string
+  content: string
+  raw_markdown: string
+  enabled: boolean
+  tags: string[]
+  scope: 'global' | 'workspace'
+  file_path: string
+}
+
+export interface BrowserTabInfo {
+  index: number
+  id: string
+  title: string
+  url: string
+  active: boolean
+}
+
+export interface BrowserState {
+  running: boolean
+  headless: boolean
+  url: string
+  title: string
+  viewport_width: number
+  viewport_height: number
+  last_screenshot_url: string
+  elements_count: number
+  elements: Array<Record<string, unknown>>
+  tabs: BrowserTabInfo[]
+  binary_found: boolean
+}
+
+export interface UploadedImage {
+  filename?: string
+  path: string
+  url: string
+  mime: string
+}
+
 export interface AgentConfig {
   workspace_dir: string
   max_steps: number
@@ -398,6 +452,12 @@ export interface AgentConfig {
   max_tokens: number
   enable_core_tools: boolean
   enable_mcp: boolean
+  enable_skills: boolean
+  enable_browser: boolean
+  permission_mode: PermissionMode
+  browser_headless: boolean
+  browser_send_images_to_llm: boolean
+  browser_executable: string
   active_provider: string
   provider_configs: Record<string, ProviderUserConfig>
   base_url_override: string
@@ -432,6 +492,10 @@ export interface AgentStatus {
   reason: string
   workspace_dir: string
   mcp_count: number
+  permission_mode?: PermissionMode
+  skills_count?: number
+  browser_running?: boolean
+  browser_url?: string
   active_provider?: string
   provider_name?: string
   api_format?: 'openai' | 'anthropic'
@@ -479,6 +543,8 @@ export interface AgentSession {
     role: 'user' | 'assistant' | 'tool'
     content?: string
     reasoning?: string
+    images?: UploadedImage[]
+    screenshot_url?: string
     tool_calls?: Array<{
       id: string
       type: string
