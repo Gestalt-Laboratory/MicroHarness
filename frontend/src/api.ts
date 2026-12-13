@@ -349,12 +349,15 @@ export const api = {
       body: JSON.stringify({ filename, data_base64, mime }),
     }),
 
-  getUpdateStatus: () => request<UpdateState>('/api/updates/status'),
-  checkUpdates: () => request<UpdateState>('/api/updates/check', { method: 'POST' }),
-  applyUpdate: () => request<UpdateState>('/api/updates/apply', { method: 'POST' }),
-  dismissUpdate: () => request<UpdateState>('/api/updates/dismiss', { method: 'POST' }),
-  saveUpdatePrefs: (prefs: { auto_check_updates?: boolean; auto_install_updates?: boolean }) =>
-    request<UpdateState>('/api/updates/preferences', {
+  getUpdateStatus: (base = '/api/updates') => request<UpdateState>(`${base}/status`),
+  checkUpdates: (base = '/api/updates') => request<UpdateState>(`${base}/check`, { method: 'POST' }),
+  applyUpdate: (base = '/api/updates') => request<UpdateState>(`${base}/apply`, { method: 'POST' }),
+  dismissUpdate: (base = '/api/updates') => request<UpdateState>(`${base}/dismiss`, { method: 'POST' }),
+  saveUpdatePrefs: (
+    prefs: { auto_check_updates?: boolean; auto_install_updates?: boolean },
+    base = '/api/updates',
+  ) =>
+    request<UpdateState>(`${base}/preferences`, {
       method: 'PUT',
       body: JSON.stringify(prefs),
     }),

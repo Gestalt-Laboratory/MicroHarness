@@ -2,7 +2,7 @@
   "name": "micro-harness-frontend",
   "private": true,
   "license": "Apache-2.0",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "type": "module",
   "scripts": {
     "dev": "vite --port 5173",

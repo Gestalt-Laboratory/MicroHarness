@@ -58,6 +58,8 @@ import {
 interface AgentPageProps {
   serverState: ServerState
   standalone?: boolean
+  embedded?: boolean
+  updateBase?: string
 }
 
 type AgentSubTab = 'chat' | 'providers' | 'prompts' | 'skills' | 'mcp' | 'options'
@@ -71,7 +73,12 @@ interface LiveStepItem {
   images?: UploadedImage[]
 }
 
-export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = false }) => {
+export const AgentPage: React.FC<AgentPageProps> = ({
+  serverState,
+  standalone = false,
+  embedded = false,
+  updateBase = '/api/updates',
+}) => {
   const [subTab, setSubTab] = useState<AgentSubTab>('chat')
   const [status, setStatus] = useState<AgentStatus | null>(null)
   const [config, setConfig] = useState<AgentConfig | null>(null)
@@ -164,7 +171,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
       api.agentListMcp(),
       api.agentListSessions(),
       api.agentListTools().catch(() => null),
-      api.getUpdateStatus().catch(() => null),
+      api.getUpdateStatus(updateBase).catch(() => null),
       api.agentListSkills().catch(() => []),
       api.agentBrowserState().catch(() => null),
     ])
@@ -669,7 +676,14 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
   const modelChoices = discoveredModelsByProvider[selectedProviderId] || []
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14, height: standalone ? 'calc(100vh - 96px)' : 'calc(100vh - 108px)' }}>
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 14,
+        height: embedded ? 'calc(100vh - 32px)' : standalone ? 'calc(100vh - 96px)' : 'calc(100vh - 108px)',
+      }}
+    >
       {/* Top Harness Bar */}
       <div className="card" style={{ padding: '12px 16px', flexShrink: 0 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
@@ -2111,7 +2125,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                 onClick={async () => {
                   setCheckingUpdate(true)
                   try {
-                    setUpdateState(await api.checkUpdates())
+                    setUpdateState(await api.checkUpdates(updateBase))
                   } finally {
                     setCheckingUpdate(false)
                   }
@@ -2124,7 +2138,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                   className="btn btn-sm btn-primary"
                   type="button"
                   disabled={updateState.status === 'downloading' || updateState.status === 'installing'}
-                  onClick={async () => setUpdateState(await api.applyUpdate())}
+                  onClick={async () => setUpdateState(await api.applyUpdate(updateBase))}
                 >
                   <Download size={13} /> Actualizar a v{updateState.latest_version}
                 </button>
@@ -2149,7 +2163,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                 type="checkbox"
                 checked={updateState?.auto_check_updates ?? true}
                 onChange={async (e) => {
-                  setUpdateState(await api.saveUpdatePrefs({ auto_check_updates: e.target.checked }))
+                  setUpdateState(await api.saveUpdatePrefs({ auto_check_updates: e.target.checked }, updateBase))
                 }}
               />
             </label>
@@ -2159,7 +2173,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                 type="checkbox"
                 checked={updateState?.auto_install_updates ?? false}
                 onChange={async (e) => {
-                  setUpdateState(await api.saveUpdatePrefs({ auto_install_updates: e.target.checked }))
+                  setUpdateState(await api.saveUpdatePrefs({ auto_install_updates: e.target.checked }, updateBase))
                 }}
               />
             </label>

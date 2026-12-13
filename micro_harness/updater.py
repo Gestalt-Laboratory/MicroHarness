@@ -137,6 +137,7 @@ def parse_sha256sums(content: str) -> dict[str, str]:
             out[fname] = digest
     return out
 
+
 UpdateStatus = Literal[
     "idle",
     "checking",
@@ -191,9 +192,14 @@ def select_release_asset(
         if not name or not url:
             continue
         lname = name.lower()
+        if "-runtime-" in lname:
+            continue
         if prefix in lname:
             matching.append(asset)
-    pool = matching or [a for a in (assets or []) if a.get("name") and a.get("browser_download_url")]
+    pool = matching or [
+        a for a in (assets or [])
+        if a.get("name") and a.get("browser_download_url") and "-runtime-" not in str(a.get("name") or "").lower()
+    ]
     if not pool:
         return None
 
@@ -229,6 +235,19 @@ def select_release_asset(
                 return cand[0]
         return None
 
+    return None
+
+
+def select_runtime_bundle_asset(assets: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Select the cross-platform embeddable `MicroHarness-runtime-<ver>.tar.gz` asset."""
+    for asset in assets or []:
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        if not name or not url:
+            continue
+        lname = name.lower()
+        if lname.startswith("microharness-runtime-") and lname.endswith(".tar.gz"):
+            return asset
     return None
 
 
@@ -310,6 +329,9 @@ class UpdateManager:
         can_auto_install_fn: Optional[Callable[[], bool]] = None,
         shutdown_callback: Optional[Callable[[], None]] = None,
         release_public_key_b64: Optional[str] = None,
+        prefs_filename: str = "update_prefs.json",
+        asset_selector: Optional[Callable[[list[dict[str, Any]]], Optional[dict[str, Any]]]] = None,
+        custom_installer: Optional[Callable[[Path, str], tuple[bool, str]]] = None,
     ) -> None:
         self.app_name = app_name
         self.current_version = current_version
@@ -317,11 +339,13 @@ class UpdateManager:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.updates_dir = self.data_dir / "updates"
-        self.prefs_file = self.data_dir / "update_prefs.json"
+        self.prefs_file = self.data_dir / prefs_filename
         self.is_frozen_fn = is_frozen_fn
         self.project_root = project_root
         self.can_auto_install_fn = can_auto_install_fn
         self.shutdown_callback = shutdown_callback
+        self.asset_selector = asset_selector
+        self.custom_installer = custom_installer
         self.release_public_key_b64 = (
             release_public_key_b64
             if release_public_key_b64 is not None
@@ -339,7 +363,7 @@ class UpdateManager:
             current_version=self.current_version,
             auto_check_updates=self._prefs.auto_check_updates,
             auto_install_updates=self._prefs.auto_install_updates,
-            can_self_update=frozen or can_git,
+            can_self_update=frozen or can_git or (self.custom_installer is not None),
             is_frozen=frozen,
         )
 
@@ -466,7 +490,11 @@ class UpdateManager:
                 published_at = str(payload.get("published_at") or "")
                 assets = payload.get("assets") if isinstance(payload.get("assets"), list) else []
 
-                chosen = select_release_asset(assets, app_prefix=self.app_name)
+                chosen = (
+                    self.asset_selector(assets)
+                    if self.asset_selector is not None
+                    else select_release_asset(assets, app_prefix=self.app_name)
+                )
                 asset_name = str(chosen.get("name") or "") if chosen else ""
                 asset_url = str(chosen.get("browser_download_url") or "") if chosen else ""
                 asset_size = int(chosen.get("size") or 0) if chosen else 0
@@ -568,7 +596,7 @@ class UpdateManager:
             return self.get_state()
 
         frozen = bool(self.is_frozen_fn())
-        if not frozen:
+        if not frozen and self.custom_installer is None:
             return await self._apply_source_git_pull()
 
         if not self._state.asset_url or not self._state.asset_name:
@@ -620,7 +648,12 @@ class UpdateManager:
 
                 self._state.status = "installing"
                 self._state.message = f"Instalando {self._state.asset_name}..."
-                should_exit, ready_msg = await asyncio.to_thread(self._launch_installer, target)
+                if self.custom_installer is not None:
+                    should_exit, ready_msg = await asyncio.to_thread(
+                        self.custom_installer, target, self._state.latest_version
+                    )
+                else:
+                    should_exit, ready_msg = await asyncio.to_thread(self._launch_installer, target)
                 self._state.status = "ready_to_restart"
                 self._state.message = ready_msg
 
@@ -660,6 +693,17 @@ class UpdateManager:
                     timeout=60,
                 )
                 out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+                if proc.returncode == 0 and (self.project_root / ".gitmodules").exists():
+                    sub = subprocess.run(
+                        ["git", "submodule", "update", "--init", "--recursive"],
+                        cwd=str(self.project_root),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    if sub.returncode != 0:
+                        sub_out = (sub.stdout or "") + ("\n" + sub.stderr if sub.stderr else "")
+                        return sub.returncode, (out + "\n" + sub_out).strip()
                 return proc.returncode, out.strip()
 
             try:

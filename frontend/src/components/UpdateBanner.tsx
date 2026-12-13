@@ -4,10 +4,14 @@ import { api, formatBytes } from '../api'
 import { UpdateState } from '../types'
 
 interface UpdateBannerProps {
+  endpointPrefix?: string
   onVersionStatusChange?: (state: UpdateState) => void
 }
 
-export const UpdateBanner: React.FC<UpdateBannerProps> = ({ onVersionStatusChange }) => {
+export const UpdateBanner: React.FC<UpdateBannerProps> = ({
+  endpointPrefix = '/api/updates',
+  onVersionStatusChange,
+}) => {
   const [state, setState] = useState<UpdateState | null>(null)
   const [showNotes, setShowNotes] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -18,7 +22,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({ onVersionStatusChang
 
     const poll = async () => {
       try {
-        const st = await api.getUpdateStatus()
+        const st = await api.getUpdateStatus(endpointPrefix)
         if (!active) return
         setState(st)
         onVersionStatusChange?.(st)
@@ -38,7 +42,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({ onVersionStatusChang
       active = false
       if (timer) clearTimeout(timer)
     }
-  }, [onVersionStatusChange])
+  }, [endpointPrefix, onVersionStatusChange])
 
   if (!state) return null
 
@@ -50,7 +54,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({ onVersionStatusChang
   const handleApply = async () => {
     setBusy(true)
     try {
-      const next = await api.applyUpdate()
+      const next = await api.applyUpdate(endpointPrefix)
       setState(next)
       onVersionStatusChange?.(next)
     } catch (e) {
@@ -63,7 +67,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({ onVersionStatusChang
 
   const handleDismiss = async () => {
     try {
-      const next = await api.dismissUpdate()
+      const next = await api.dismissUpdate(endpointPrefix)
       setState(next)
       onVersionStatusChange?.(next)
     } catch {
@@ -137,7 +141,8 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({ onVersionStatusChang
                 </>
               ) : (
                 <>
-                  <Download size={12} /> {state.is_frozen ? 'Actualizar ahora' : 'Actualizar (git pull)'}
+                  <Download size={12} />{' '}
+                  {state.is_frozen || endpointPrefix !== '/api/updates' ? 'Actualizar ahora' : 'Actualizar (git pull)'}
                 </>
               )}
             </button>
