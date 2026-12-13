@@ -1,0 +1,578 @@
+"""GitHub Releases auto-check and self-update support for OmniLLm and MicroHarness."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Literal, Optional
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+UpdateStatus = Literal[
+    "idle",
+    "checking",
+    "available",
+    "up_to_date",
+    "downloading",
+    "installing",
+    "ready_to_restart",
+    "error",
+]
+
+
+def parse_semver(tag: str) -> tuple[int, int, int]:
+    """Parse a release tag like 'v1.2.3' or '1.2.3-beta.1' into (major, minor, patch)."""
+    raw = (tag or "").strip().lstrip("vV")
+    core = raw.split("-", 1)[0].split("+", 1)[0]
+    nums = [int(p) for p in re.findall(r"\d+", core)[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return (nums[0], nums[1], nums[2])
+
+
+def is_newer_version(latest_tag: str, current_version: str) -> bool:
+    """Return True when latest_tag represents a strictly newer semantic version."""
+    return parse_semver(latest_tag) > parse_semver(current_version)
+
+
+def _norm_arch(arch: Optional[str]) -> str:
+    val = (arch or platform.machine() or "").strip().lower()
+    if val in ("amd64", "x86_64", "x64"):
+        return "x64"
+    if val in ("arm64", "aarch64"):
+        return "arm64"
+    return val
+
+
+def select_release_asset(
+    assets: list[dict[str, Any]],
+    app_prefix: str,
+    plat: Optional[str] = None,
+    arch: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Select the best matching release binary asset for the current OS and architecture."""
+    target_plat = (plat or sys.platform).lower()
+    target_arch = _norm_arch(arch)
+    prefix = app_prefix.lower()
+
+    matching: list[dict[str, Any]] = []
+    for asset in assets or []:
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        if not name or not url:
+            continue
+        lname = name.lower()
+        if prefix in lname:
+            matching.append(asset)
+    pool = matching or [a for a in (assets or []) if a.get("name") and a.get("browser_download_url")]
+    if not pool:
+        return None
+
+    if target_plat.startswith("win"):
+        exes = [a for a in pool if str(a["name"]).lower().endswith(".exe")]
+        if not exes:
+            return None
+        setups = [a for a in exes if "setup" in str(a["name"]).lower()]
+        return setups[0] if setups else exes[0]
+
+    if target_plat == "darwin":
+        dmgs = [a for a in pool if str(a["name"]).lower().endswith(".dmg")]
+        if not dmgs:
+            return None
+        if target_arch == "arm64":
+            arm = [a for a in dmgs if any(k in str(a["name"]).lower() for k in ("arm64", "aarch64", "silicon"))]
+            if arm:
+                return arm[0]
+        elif target_arch == "x64":
+            x64 = [a for a in dmgs if any(k in str(a["name"]).lower() for k in ("x64", "x86_64", "intel"))]
+            if x64:
+                return x64[0]
+        return dmgs[0]
+
+    if target_plat.startswith("linux"):
+        for ext in (".appimage", ".deb", ".tar.gz"):
+            cand = [a for a in pool if str(a["name"]).lower().endswith(ext)]
+            if cand:
+                if target_arch == "arm64":
+                    arm = [a for a in cand if any(k in str(a["name"]).lower() for k in ("arm64", "aarch64"))]
+                    if arm:
+                        return arm[0]
+                return cand[0]
+        return None
+
+    return None
+
+
+def validate_release_asset_url(url: str, github_repo: str) -> str:
+    """Verify an asset URL originates strictly from the configured GitHub repository releases."""
+    expected_prefix = f"https://github.com/{github_repo}/releases/download/"
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
+        raise ValueError(f"URL de descarga bloqueada (host inesperado): {url}")
+    if not url.startswith(expected_prefix):
+        raise ValueError(f"URL de descarga no pertenece a {github_repo}/releases/download/: {url}")
+    return url
+
+
+def safe_download_target(updates_dir: Path, asset_name: str) -> Path:
+    """Build a canonical destination path inside updates_dir, preventing path traversal."""
+    clean_name = Path(asset_name).name.strip()
+    if not clean_name or clean_name in (".", "..") or "/" in clean_name or "\\" in clean_name:
+        raise ValueError(f"Nombre de archivo de actualización inválido: {asset_name!r}")
+    root = updates_dir.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    target = (root / clean_name).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError("Ruta de descarga fuera del directorio permitido")
+    return target
+
+
+class UpdatePreferences(BaseModel):
+    auto_check_updates: bool = True
+    auto_install_updates: bool = False
+    dismissed_version: str = ""
+
+
+class UpdatePreferencesPatch(BaseModel):
+    auto_check_updates: Optional[bool] = None
+    auto_install_updates: Optional[bool] = None
+
+
+class UpdateState(BaseModel):
+    app_name: str
+    github_repo: str
+    current_version: str
+    latest_version: str = ""
+    release_url: str = ""
+    release_name: str = ""
+    release_notes: str = ""
+    published_at: str = ""
+    asset_name: str = ""
+    asset_url: str = ""
+    asset_size_bytes: int = 0
+    downloaded_bytes: int = 0
+    download_progress_pct: float = 0.0
+    status: UpdateStatus = "idle"
+    error: str = ""
+    message: str = ""
+    checked_at: str = ""
+    update_available: bool = False
+    dismissed: bool = False
+    auto_check_updates: bool = True
+    auto_install_updates: bool = False
+    can_self_update: bool = False
+    is_frozen: bool = False
+
+
+class UpdateManager:
+    """Tracks GitHub releases, preferences, and platform-specific self-updates."""
+
+    def __init__(
+        self,
+        app_name: str,
+        current_version: str,
+        github_repo: str,
+        data_dir: Path,
+        is_frozen_fn: Callable[[], bool],
+        project_root: Optional[Path] = None,
+        can_auto_install_fn: Optional[Callable[[], bool]] = None,
+        shutdown_callback: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self.app_name = app_name
+        self.current_version = current_version
+        self.github_repo = github_repo
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.updates_dir = self.data_dir / "updates"
+        self.prefs_file = self.data_dir / "update_prefs.json"
+        self.is_frozen_fn = is_frozen_fn
+        self.project_root = project_root
+        self.can_auto_install_fn = can_auto_install_fn
+        self.shutdown_callback = shutdown_callback
+
+        self._lock = asyncio.Lock()
+        self._startup_task: Optional[asyncio.Task[Any]] = None
+        self._prefs = self._load_prefs()
+        frozen = bool(self.is_frozen_fn())
+        can_git = bool(not frozen and self.project_root and (self.project_root / ".git").exists())
+        self._state = UpdateState(
+            app_name=self.app_name,
+            github_repo=self.github_repo,
+            current_version=self.current_version,
+            auto_check_updates=self._prefs.auto_check_updates,
+            auto_install_updates=self._prefs.auto_install_updates,
+            can_self_update=frozen or can_git,
+            is_frozen=frozen,
+        )
+
+    def _load_prefs(self) -> UpdatePreferences:
+        if self.prefs_file.exists():
+            try:
+                data = json.loads(self.prefs_file.read_text(encoding="utf-8"))
+                return UpdatePreferences.model_validate(data)
+            except Exception:
+                pass
+        return UpdatePreferences()
+
+    def _save_prefs(self) -> None:
+        self.prefs_file.parent.mkdir(parents=True, exist_ok=True)
+        self.prefs_file.write_text(
+            json.dumps(self._prefs.model_dump(mode="json"), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def get_state(self) -> UpdateState:
+        return self._state.model_copy()
+
+    def get_preferences(self) -> UpdatePreferences:
+        return self._prefs.model_copy()
+
+    def save_preferences(
+        self,
+        auto_check_updates: Optional[bool] = None,
+        auto_install_updates: Optional[bool] = None,
+    ) -> UpdateState:
+        if auto_check_updates is not None:
+            self._prefs.auto_check_updates = bool(auto_check_updates)
+        if auto_install_updates is not None:
+            self._prefs.auto_install_updates = bool(auto_install_updates)
+        self._save_prefs()
+        self._state.auto_check_updates = self._prefs.auto_check_updates
+        self._state.auto_install_updates = self._prefs.auto_install_updates
+        return self.get_state()
+
+    def dismiss_current_update(self) -> UpdateState:
+        if self._state.latest_version:
+            self._prefs.dismissed_version = self._state.latest_version
+            self._save_prefs()
+        self._state.dismissed = True
+        return self.get_state()
+
+    def set_shutdown_callback(self, cb: Callable[[], None]) -> None:
+        self.shutdown_callback = cb
+
+    def startup_check_and_maybe_update(self) -> None:
+        """Schedule a non-blocking startup update check when allowed."""
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        if os.environ.get("OMNILLM_DISABLE_AUTO_UPDATE") == "1":
+            return
+        if os.environ.get("MICROHARNESS_DISABLE_AUTO_UPDATE") == "1":
+            return
+        if not self._prefs.auto_check_updates:
+            return
+        if self._startup_task and not self._startup_task.done():
+            return
+
+        async def _runner() -> None:
+            try:
+                await asyncio.sleep(1.5)
+                state = await self.check_for_updates(force=True)
+                if (
+                    state.update_available
+                    and state.can_self_update
+                    and self._prefs.auto_install_updates
+                    and (self.can_auto_install_fn is None or self.can_auto_install_fn())
+                ):
+                    await self.apply_update()
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                self._state.error = str(exc)
+
+        self._startup_task = asyncio.create_task(_runner())
+
+    async def stop(self) -> None:
+        if self._startup_task and not self._startup_task.done():
+            self._startup_task.cancel()
+            try:
+                await self._startup_task
+            except asyncio.CancelledError:
+                pass
+
+    async def _fetch_latest_release(self) -> dict[str, Any]:
+        api_url = f"https://api.github.com/repos/{self.github_repo}/releases/latest"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"{self.app_name}/{self.current_version}",
+        }
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            resp = await client.get(api_url, headers=headers)
+            if resp.status_code == 404:
+                return {"_not_found": True}
+            resp.raise_for_status()
+            return resp.json()
+
+    async def check_for_updates(self, force: bool = False) -> UpdateState:
+        if self._state.status in ("downloading", "installing") and not force:
+            return self.get_state()
+
+        async with self._lock:
+            self._state.status = "checking"
+            self._state.error = ""
+            self._state.message = "Comprobando lanzamientos en GitHub..."
+            try:
+                payload = await self._fetch_latest_release()
+                self._state.checked_at = datetime.now(timezone.utc).isoformat()
+                if payload.get("_not_found"):
+                    self._state.status = "up_to_date"
+                    self._state.update_available = False
+                    self._state.message = "Todavía no hay releases publicadas en GitHub."
+                    return self.get_state()
+
+                tag = str(payload.get("tag_name") or "").strip()
+                clean_latest = tag.lstrip("vV")
+                release_url = str(payload.get("html_url") or f"https://github.com/{self.github_repo}/releases/latest")
+                release_name = str(payload.get("name") or tag or clean_latest)
+                release_notes = str(payload.get("body") or "")
+                published_at = str(payload.get("published_at") or "")
+                assets = payload.get("assets") if isinstance(payload.get("assets"), list) else []
+
+                chosen = select_release_asset(assets, app_prefix=self.app_name)
+                asset_name = str(chosen.get("name") or "") if chosen else ""
+                asset_url = str(chosen.get("browser_download_url") or "") if chosen else ""
+                asset_size = int(chosen.get("size") or 0) if chosen else 0
+                if asset_url:
+                    validate_release_asset_url(asset_url, self.github_repo)
+
+                newer = bool(clean_latest and is_newer_version(clean_latest, self.current_version))
+                self._state.latest_version = clean_latest or tag
+                self._state.release_url = release_url
+                self._state.release_name = release_name
+                self._state.release_notes = release_notes
+                self._state.published_at = published_at
+                self._state.asset_name = asset_name
+                self._state.asset_url = asset_url
+                self._state.asset_size_bytes = asset_size
+                self._state.update_available = newer
+                self._state.dismissed = bool(
+                    newer and self._prefs.dismissed_version == self._state.latest_version and not force
+                )
+                self._state.download_progress_pct = 0.0
+                self._state.downloaded_bytes = 0
+
+                if newer:
+                    self._state.status = "available"
+                    self._state.message = f"Nueva versión disponible: v{self._state.latest_version}"
+                else:
+                    self._state.status = "up_to_date"
+                    self._state.message = f"Estás en la última versión (v{self.current_version})."
+            except Exception as exc:
+                self._state.status = "error"
+                self._state.error = f"No se pudo comprobar actualizaciones: {exc}"
+                self._state.message = self._state.error
+            return self.get_state()
+
+    async def apply_update(self) -> UpdateState:
+        async with self._lock:
+            if self._state.status in ("downloading", "installing"):
+                raise HTTPException(status_code=409, detail="Ya hay una actualización en curso.")
+
+        if not self._state.latest_version:
+            await self.check_for_updates(force=True)
+
+        if not self._state.update_available:
+            return self.get_state()
+
+        frozen = bool(self.is_frozen_fn())
+        if not frozen:
+            return await self._apply_source_git_pull()
+
+        if not self._state.asset_url or not self._state.asset_name:
+            self._state.status = "error"
+            self._state.error = (
+                "No se encontró un instalador compatible para tu sistema en esta release. "
+                "Descárgalo manualmente desde GitHub."
+            )
+            return self.get_state()
+
+        async with self._lock:
+            self._state.status = "downloading"
+            self._state.error = ""
+            self._state.download_progress_pct = 0.0
+            self._state.downloaded_bytes = 0
+            self._state.message = f"Descargando {self._state.asset_name}..."
+            try:
+                safe_url = validate_release_asset_url(self._state.asset_url, self.github_repo)
+                target = safe_download_target(self.updates_dir, self._state.asset_name)
+                part = target.with_suffix(target.suffix + ".part")
+
+                async with httpx.AsyncClient(timeout=None, follow_redirects=True) as client:
+                    async with client.stream(
+                        "GET",
+                        safe_url,
+                        headers={"User-Agent": f"{self.app_name}/{self.current_version}"},
+                    ) as resp:
+                        resp.raise_for_status()
+                        total = int(resp.headers.get("content-length") or self._state.asset_size_bytes or 0)
+                        if total > 0:
+                            self._state.asset_size_bytes = total
+                        written = 0
+                        with part.open("wb") as fh:
+                            async for chunk in resp.aiter_bytes(chunk_size=128 * 1024):
+                                if not chunk:
+                                    continue
+                                fh.write(chunk)
+                                written += len(chunk)
+                                self._state.downloaded_bytes = written
+                                if total > 0:
+                                    self._state.download_progress_pct = min(100.0, round((written / total) * 100.0, 1))
+                part.replace(target)
+                self._state.download_progress_pct = 100.0
+
+                self._state.status = "installing"
+                self._state.message = f"Instalando {self._state.asset_name}..."
+                should_exit, ready_msg = await asyncio.to_thread(self._launch_installer, target)
+                self._state.status = "ready_to_restart"
+                self._state.message = ready_msg
+
+                if should_exit and self.shutdown_callback is not None:
+                    cb = self.shutdown_callback
+
+                    async def _delayed_exit() -> None:
+                        await asyncio.sleep(0.5)
+                        cb()
+
+                    asyncio.create_task(_delayed_exit())
+            except Exception as exc:
+                self._state.status = "error"
+                self._state.error = f"Error al actualizar: {exc}"
+                self._state.message = self._state.error
+            return self.get_state()
+
+    async def _apply_source_git_pull(self) -> UpdateState:
+        async with self._lock:
+            if not self.project_root or not (self.project_root / ".git").exists():
+                self._state.status = "error"
+                self._state.error = "Modo código fuente sin repositorio Git: descarga la nueva versión desde GitHub."
+                return self.get_state()
+
+            self._state.status = "installing"
+            self._state.error = ""
+            self._state.message = "Actualizando repositorio con git pull --ff-only..."
+
+            def _pull() -> tuple[int, str]:
+                proc = subprocess.run(
+                    ["git", "pull", "--ff-only", "origin", "main"],
+                    cwd=str(self.project_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+                return proc.returncode, out.strip()
+
+            try:
+                rc, output = await asyncio.to_thread(_pull)
+                if rc != 0:
+                    self._state.status = "error"
+                    self._state.error = f"git pull falló (código {rc}): {output}"
+                    return self.get_state()
+                self._state.status = "ready_to_restart"
+                self._state.message = "Código actualizado desde GitHub. Reinicia la aplicación para aplicar los cambios."
+            except Exception as exc:
+                self._state.status = "error"
+                self._state.error = f"Error ejecutando git pull: {exc}"
+            return self.get_state()
+
+    def _launch_installer(self, artifact: Path) -> tuple[bool, str]:
+        """Launch or stage the downloaded installer for the current OS.
+
+        Returns (should_shutdown_app, status_message).
+        """
+        plat = sys.platform.lower()
+        name_lower = artifact.name.lower()
+
+        if plat.startswith("win") and name_lower.endswith(".exe"):
+            cmd = [str(artifact), "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS", "/SP-"]
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen(
+                cmd,
+                creationflags=flags,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            return True, "Instalador iniciado. La aplicación se reiniciará automáticamente..."
+
+        if plat == "darwin" and name_lower.endswith(".dmg"):
+            subprocess.Popen(["open", str(artifact)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return False, (
+                f"Imagen {artifact.name} abierta. Arrastra {self.app_name} a Aplicaciones y vuelve a abrirla."
+            )
+
+        if plat.startswith("linux"):
+            if name_lower.endswith(".appimage"):
+                artifact.chmod(artifact.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                current_appimage = os.environ.get("APPIMAGE", "")
+                if current_appimage:
+                    dest = Path(current_appimage)
+                    staged = dest.with_suffix(".AppImage.new")
+                    shutil.copy2(artifact, staged)
+                    staged.chmod(staged.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                    os.replace(staged, dest)
+                    subprocess.Popen([str(dest)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return True, "AppImage actualizado. Reiniciando la aplicación..."
+                subprocess.Popen([str(artifact)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return False, f"Nueva AppImage iniciada desde {artifact}."
+
+            if name_lower.endswith(".tar.gz"):
+                extract_root = (self.updates_dir / "extracted").resolve()
+                extract_root.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(artifact, "r:gz") as tar:
+                    tar.extractall(path=extract_root, filter="data")
+                if shutil.which("xdg-open"):
+                    subprocess.Popen(["xdg-open", str(extract_root)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return False, f"Paquete extraído en {extract_root}."
+
+            if name_lower.endswith(".deb"):
+                if shutil.which("xdg-open"):
+                    subprocess.Popen(["xdg-open", str(artifact)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return False, f"Paquete .deb descargado en {artifact}. Instálalo y reinicia."
+
+        return False, f"Descargado en {artifact}. Instálalo manualmente para completar la actualización."
+
+
+def create_updates_router(updater: UpdateManager) -> APIRouter:
+    router = APIRouter(tags=["updates"])
+
+    @router.get("/status")
+    async def update_status() -> dict[str, Any]:
+        return updater.get_state().model_dump(mode="json")
+
+    @router.post("/check")
+    async def update_check() -> dict[str, Any]:
+        state = await updater.check_for_updates(force=True)
+        return state.model_dump(mode="json")
+
+    @router.post("/apply")
+    async def update_apply() -> dict[str, Any]:
+        state = await updater.apply_update()
+        return state.model_dump(mode="json")
+
+    @router.post("/dismiss")
+    async def update_dismiss() -> dict[str, Any]:
+        state = updater.dismiss_current_update()
+        return state.model_dump(mode="json")
+
+    @router.put("/preferences")
+    async def update_preferences(patch: UpdatePreferencesPatch) -> dict[str, Any]:
+        state = updater.save_preferences(
+            auto_check_updates=patch.auto_check_updates,
+            auto_install_updates=patch.auto_install_updates,
+        )
+        return state.model_dump(mode="json")
+
+    return router

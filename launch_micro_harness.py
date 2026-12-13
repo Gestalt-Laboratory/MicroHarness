@@ -160,6 +160,7 @@ def main() -> None:
         base_url=args.base_url,
         model=args.model,
         api_key=args.api_key,
+        allowed_hosts=[args.host],
     )
 
     port = find_free_port(args.host, args.port, strict=args.strict_port)
@@ -177,6 +178,19 @@ def main() -> None:
         uv_kwargs["log_config"] = None
 
     server = uvicorn.Server(uvicorn.Config(app, **uv_kwargs))
+
+    def _request_shutdown() -> None:
+        server.should_exit = True
+        try:
+            import webview
+
+            for win in list(webview.windows):
+                win.destroy()
+        except Exception:
+            pass
+
+    if hasattr(app.state, "updater"):
+        app.state.updater.set_shutdown_callback(_request_shutdown)
 
     if args.no_window:
         if not frozen:

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build standalone Linux packages for MicroHarness (.tar.gz, .deb, .AppImage)
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${OMNILLM_VERSION:-1.0.0}"
+VERSION="${MICROHARNESS_VERSION:-${OMNILLM_VERSION:-1.0.1}}"
 ARCH_UNAME="$(uname -m)"
 PY_BIN="${PYTHON_BIN:-$ROOT_DIR/.venv/bin/python}"
 

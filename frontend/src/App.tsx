@@ -1,3 +1,6 @@
+import { useEffect, useState } from 'react'
+import { api } from './api'
+import { UpdateBanner } from './components/UpdateBanner'
 import { AgentPage } from './pages/AgentPage'
 import { ServerState } from './types'
 
@@ -16,6 +19,15 @@ const STANDALONE_SERVER_STATE: ServerState = {
 }
 
 export function App() {
+  const [appVersion, setAppVersion] = useState('')
+
+  useEffect(() => {
+    api
+      .getAppMode()
+      .then((res) => setAppVersion(res.version || ''))
+      .catch(() => {})
+  }, [])
+
   return (
     <div className="app-shell" style={{ gridTemplateColumns: '1fr' }}>
       <div className="main-area">
@@ -28,9 +40,10 @@ export function App() {
             </span>
           </div>
           <div className="topbar-right">
-            <span className="chip mono">Standalone</span>
+            <span className="chip mono">Standalone{appVersion ? ` · v${appVersion}` : ''}</span>
           </div>
         </header>
+        <UpdateBanner />
         <main className="content-scroll">
           <AgentPage serverState={STANDALONE_SERVER_STATE} standalone />
         </main>

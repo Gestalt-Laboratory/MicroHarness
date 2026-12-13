@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Bot,
   CheckCircle2,
+  Download,
+  ExternalLink,
   Eye,
   FileText,
   FolderOpen,
@@ -34,6 +36,7 @@ import {
   MCPServerConfig,
   ProviderUserConfig,
   ServerState,
+  UpdateState,
 } from '../types'
 
 interface AgentPageProps {
@@ -97,6 +100,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
   const [turnStats, setTurnStats] = useState<{ ttft_ms: number; decode_tps: number; prompt_tokens: number; output_tokens: number } | null>(null)
   const [feedback, setFeedback] = useState('')
   const [browseWorkspaceOpen, setBrowseWorkspaceOpen] = useState(false)
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
 
   const bottomRef = useRef<HTMLDivElement>(null)
 
@@ -106,7 +111,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
   }
 
   const refreshAgentState = useCallback(async () => {
-    const [st, cfg, provRes, pr, mcp, sessList, tInfo] = await Promise.all([
+    const [st, cfg, provRes, pr, mcp, sessList, tInfo, upd] = await Promise.all([
       api.agentStatus(),
       api.agentGetConfig(),
       api.agentListProviders(),
@@ -114,9 +119,11 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
       api.agentListMcp(),
       api.agentListSessions(),
       api.agentListTools().catch(() => null),
+      api.getUpdateStatus().catch(() => null),
     ])
     setStatus(st)
     setConfig(cfg)
+    if (upd) setUpdateState(upd)
     setProviders(provRes.providers)
     const activePid = cfg.active_provider || provRes.active_provider || 'omnillm'
     setSelectedProviderId(activePid)
@@ -1160,6 +1167,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
 
       {/* 4. OPCIONES MÍNIMAS */}
       {subTab === 'options' && config && (
+        <>
         <div className="card" style={{ overflowY: 'auto' }}>
           <div className="card-header">
             <div>
@@ -1259,6 +1267,86 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
             </label>
           </div>
         </div>
+
+        <div className="card" style={{ marginTop: 14 }}>
+          <div className="card-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <Download size={16} color="var(--cyan)" />
+              <h3 className="card-title">Actualizaciones automáticas (GitHub Releases)</h3>
+              {updateState && (
+                <span className="pill info mono" style={{ fontSize: 11.5 }}>
+                  v{updateState.current_version}
+                </span>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                className="btn btn-sm"
+                type="button"
+                disabled={checkingUpdate || updateState?.status === 'downloading' || updateState?.status === 'installing'}
+                onClick={async () => {
+                  setCheckingUpdate(true)
+                  try {
+                    setUpdateState(await api.checkUpdates())
+                  } finally {
+                    setCheckingUpdate(false)
+                  }
+                }}
+              >
+                <RefreshCw size={13} className={checkingUpdate ? 'spin' : ''} /> Buscar ahora
+              </button>
+              {updateState?.update_available && (
+                <button
+                  className="btn btn-sm btn-primary"
+                  type="button"
+                  disabled={updateState.status === 'downloading' || updateState.status === 'installing'}
+                  onClick={async () => setUpdateState(await api.applyUpdate())}
+                >
+                  <Download size={13} /> Actualizar a v{updateState.latest_version}
+                </button>
+              )}
+              {updateState?.release_url && (
+                <a
+                  className="btn btn-sm"
+                  href={updateState.release_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ textDecoration: 'none' }}
+                >
+                  <ExternalLink size={13} /> GitHub
+                </a>
+              )}
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <label className="toggle-row">
+              <span>Comprobar actualizaciones al iniciar la aplicación</span>
+              <input
+                type="checkbox"
+                checked={updateState?.auto_check_updates ?? true}
+                onChange={async (e) => {
+                  setUpdateState(await api.saveUpdatePrefs({ auto_check_updates: e.target.checked }))
+                }}
+              />
+            </label>
+            <label className="toggle-row">
+              <span>Descargar e instalar automáticamente al iniciar cuando exista nueva versión</span>
+              <input
+                type="checkbox"
+                checked={updateState?.auto_install_updates ?? false}
+                onChange={async (e) => {
+                  setUpdateState(await api.saveUpdatePrefs({ auto_install_updates: e.target.checked }))
+                }}
+              />
+            </label>
+            {updateState?.message && (
+              <div className="mono" style={{ fontSize: 12, color: updateState.error ? 'var(--rose)' : 'var(--text-secondary)' }}>
+                {updateState.message}
+              </div>
+            )}
+          </div>
+        </div>
+        </>
       )}
 
       {/* Modal Vista Previa Exacta del System Prompt */}

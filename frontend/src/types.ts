@@ -423,3 +423,39 @@ export interface AgentSession {
     ok?: boolean
   }>
 }
+
+export type UpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up_to_date'
+  | 'downloading'
+  | 'installing'
+  | 'ready_to_restart'
+  | 'error'
+
+export interface UpdateState {
+  app_name: string
+  github_repo: string
+  current_version: string
+  latest_version: string
+  release_url: string
+  release_name: string
+  release_notes: string
+  published_at: string
+  asset_name: string
+  asset_url: string
+  asset_size_bytes: number
+  downloaded_bytes: number
+  download_progress_pct: number
+  status: UpdateStatus
+  error: string
+  message: string
+  checked_at: string
+  update_available: boolean
+  dismissed: boolean
+  auto_check_updates: boolean
+  auto_install_updates: boolean
+  can_self_update: boolean
+  is_frozen: boolean
+}

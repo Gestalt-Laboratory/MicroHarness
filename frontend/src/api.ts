@@ -27,6 +27,7 @@ import {
   ServerState,
   SystemInfo,
   TelemetrySnapshot,
+  UpdateState,
 } from './types'
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -255,6 +256,16 @@ export const api = {
     request<AgentSession>(`/api/agent/sessions/${id}/compact`, { method: 'POST' }),
   agentAbortSession: (id: string) =>
     request<{ aborted: boolean }>(`/api/agent/sessions/${id}/abort`, { method: 'POST' }),
+
+  getUpdateStatus: () => request<UpdateState>('/api/updates/status'),
+  checkUpdates: () => request<UpdateState>('/api/updates/check', { method: 'POST' }),
+  applyUpdate: () => request<UpdateState>('/api/updates/apply', { method: 'POST' }),
+  dismissUpdate: () => request<UpdateState>('/api/updates/dismiss', { method: 'POST' }),
+  saveUpdatePrefs: (prefs: { auto_check_updates?: boolean; auto_install_updates?: boolean }) =>
+    request<UpdateState>('/api/updates/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(prefs),
+    }),
 }
 
 export function formatBytes(bytes: number): string {

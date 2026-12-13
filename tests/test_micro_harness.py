@@ -229,7 +229,7 @@ async def test_dynamic_model_discovery_and_standalone_app(monkeypatch, tmp_path:
     assert r2["ok"] is True and r2["models"] == ["qwen3:32b"]
 
     app = build_standalone_app(agent_dir=tmp_path / "agent", workspace=tmp_path)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8787") as client:
         assert client.get("/api/app/mode").json()["mode"] == "microharness"
         assert client.get("/api/agent/status").json()["standalone"] is True
         assert client.get("/api/agent/tools").json()["total"] == 4
