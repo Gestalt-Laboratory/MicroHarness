@@ -60,22 +60,33 @@ class PromptEntry(BaseModel):
     is_customized: bool
 
 
-def load_project_instructions(workspace: Path) -> str:
-    """Load AGENTS.md / CLAUDE.md / .pi/SYSTEM.md from workspace if present."""
-    sections: list[str] = []
+def find_project_instruction_files(workspace: Path) -> list[Path]:
+    """Return existing instruction files (`AGENTS.md`, `CLAUDE.md`, `.pi/SYSTEM.md`)."""
     candidates = [
         workspace / "AGENTS.md",
         workspace / "CLAUDE.md",
         workspace / ".pi" / "SYSTEM.md",
     ]
+    found: list[Path] = []
     for path in candidates:
         try:
-            if path.exists() and path.is_file():
-                text = path.read_text(encoding="utf-8", errors="replace").strip()
-                if text:
-                    if len(text) > 12000:
-                        text = text[:12000] + "\n... [truncado]"
-                    sections.append(f"### Instrucciones del proyecto ({path.name})\n{text}")
+            if path.exists() and path.is_file() and path.read_text(encoding="utf-8", errors="replace").strip():
+                found.append(path)
+        except OSError:
+            continue
+    return found
+
+
+def load_project_instructions(workspace: Path) -> str:
+    """Load AGENTS.md / CLAUDE.md / .pi/SYSTEM.md from workspace if present."""
+    sections: list[str] = []
+    for path in find_project_instruction_files(workspace):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                if len(text) > 12000:
+                    text = text[:12000] + "\n... [truncado]"
+                sections.append(f"### Instrucciones del proyecto ({path.name})\n{text}")
         except OSError:
             continue
     return "\n\n".join(sections)
@@ -144,11 +155,16 @@ class PromptStore:
         workspace: str,
         tools_summary: str,
         extra_note: str = "",
+        include_project_instructions: bool = True,
     ) -> str:
         ws_path = Path(workspace).expanduser()
         system_tpl = self.get_prompt("system").content
         guidelines = self.get_prompt("tool_guidelines").content.strip()
-        project_instr = load_project_instructions(ws_path) if ws_path.exists() else ""
+        project_instr = (
+            load_project_instructions(ws_path)
+            if (include_project_instructions and ws_path.exists())
+            else ""
+        )
 
         rendered = (
             system_tpl.replace("{{workspace}}", str(ws_path))

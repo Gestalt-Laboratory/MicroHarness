@@ -10,11 +10,11 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: Install Python dependencies
@@ -52,7 +52,7 @@ jobs:
           } else {
             & $iscc packaging\MicroHarness.iss
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: MicroHarness-windows-x64
           path: release/*.exe
@@ -60,11 +60,11 @@ jobs:
   build-macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: Install Python dependencies
@@ -83,8 +83,8 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             TAG_VER="${GITHUB_REF_NAME#v}"
           fi
-          MICROHARNESS_VERSION="${TAG_VER:-1.0.1}" SKIP_FRONTEND=1 bash packaging/macos/build_micro_harness_dmg.sh
-      - uses: actions/upload-artifact@v4
+          MICROHARNESS_VERSION="${TAG_VER:-1.0.2}" SKIP_FRONTEND=1 bash packaging/macos/build_micro_harness_dmg.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: MicroHarness-macos-arm64
           path: release/*.dmg
@@ -92,11 +92,11 @@ jobs:
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: Install Linux GTK/WebKit system dependencies
@@ -120,8 +120,8 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             TAG_VER="${GITHUB_REF_NAME#v}"
           fi
-          MICROHARNESS_VERSION="${TAG_VER:-1.0.1}" SKIP_FRONTEND=1 bash packaging/linux/build_micro_harness_linux.sh
-      - uses: actions/upload-artifact@v4
+          MICROHARNESS_VERSION="${TAG_VER:-1.0.2}" SKIP_FRONTEND=1 bash packaging/linux/build_micro_harness_linux.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: MicroHarness-linux-x86_64
           path: |
@@ -136,25 +136,56 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
-      - name: Publish GitHub Release
+      - name: Generate SHA256SUMS (and optional Ed25519 signature)
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          shopt -s nullglob
+          mkdir -p artifacts/stage
+          for f in artifacts/*/*.exe artifacts/*/*.dmg artifacts/*/*.deb artifacts/*/*.tar.gz artifacts/*/*.AppImage; do
+            cp "$f" "artifacts/stage/$(basename "$f")"
+          done
+          if [ -z "$(ls -A artifacts/stage)" ]; then
+            echo "No release artifacts found to attach." >&2
+            exit 1
+          fi
+          (cd artifacts/stage && sha256sum * > ../SHA256SUMS)
+          if [ -n "${RELEASE_ED25519_PRIVATE_KEY:-}" ]; then
+            python3 - <<'PY'
+          import base64, os
+          from pathlib import Path
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          raw = base64.b64decode(os.environ["RELEASE_ED25519_PRIVATE_KEY"].strip())
+          key = Ed25519PrivateKey.from_private_bytes(raw[:32])
+          sig = key.sign(Path("artifacts/SHA256SUMS").read_bytes())
+          Path("artifacts/SHA256SUMS.sig").write_text(base64.b64encode(sig).decode() + "\n", encoding="utf-8")
+          PY
+          fi
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            artifacts/stage/*
+            artifacts/SHA256SUMS
+      - name: Publish immutable GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           shopt -s nullglob
-          FILES=(artifacts/*/*.exe artifacts/*/*.dmg artifacts/*/*.deb artifacts/*/*.tar.gz artifacts/*/*.AppImage)
-          if [ ${#FILES[@]} -eq 0 ]; then
-            echo "No release artifacts found to attach." >&2
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; refusing to overwrite published artifacts." >&2
             exit 1
           fi
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${FILES[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" "${FILES[@]}" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "MicroHarness $GITHUB_REF_NAME" \
-              --generate-notes
+          EXTRA_SIG=()
+          if [ -f artifacts/SHA256SUMS.sig ]; then
+            EXTRA_SIG+=(artifacts/SHA256SUMS.sig)
           fi
+          gh release create "$GITHUB_REF_NAME" artifacts/stage/* artifacts/SHA256SUMS "${EXTRA_SIG[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "MicroHarness $GITHUB_REF_NAME" \
+            --generate-notes

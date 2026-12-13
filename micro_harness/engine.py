@@ -5,6 +5,7 @@ import asyncio
 import json
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Literal, Optional
@@ -13,8 +14,9 @@ import httpx
 from pydantic import BaseModel, Field
 
 from micro_harness.mcp_client import MCPManager
-from micro_harness.prompts import PromptStore
+from micro_harness.prompts import PromptStore, find_project_instruction_files
 from micro_harness.providers import ProviderUserConfig, get_provider_info
+from micro_harness.secrets import CLEAR_SECRET_SENTINEL, SecretStore, is_masked_or_empty, mask_secret
 from micro_harness.sessions import AgentSession, SessionStore
 from micro_harness.tools import CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
 
@@ -50,6 +52,11 @@ class AgentConfig(BaseModel):
     model_override: str = ""
     api_key_override: str = ""
     extra_system_note: str = ""
+    allowed_paths: list[str] = Field(default_factory=list)
+    tool_approvals: dict[str, Literal["ask", "allow"]] = Field(
+        default_factory=lambda: {"bash": "ask", "write": "ask", "edit": "ask"}
+    )
+    trusted_workspaces: list[str] = Field(default_factory=list)
 
 
 class AgentHarness:
@@ -72,41 +79,94 @@ class AgentHarness:
         self._on_progress = on_progress
         self._on_complete = on_complete
         self._lock = threading.Lock()
+        self._secrets = SecretStore(service_name="micro_harness", fallback_file=self.agent_dir / ".secrets.json")
         self._config = self._load_config()
         self._abort_events: dict[str, asyncio.Event] = {}
+        self._pending_approvals: dict[str, asyncio.Future[str]] = {}
+        self._pending_approval_meta: dict[str, dict[str, Any]] = {}
+        self._session_allowed_tools: dict[str, set[str]] = {}
+
+    def _write_scrubbed_config(self, cfg: AgentConfig) -> None:
+        scrubbed = cfg.model_copy(deep=True)
+        scrubbed.api_key_override = ""
+        for ucfg in scrubbed.provider_configs.values():
+            ucfg.api_key = ""
+        self.config_file.write_text(
+            json.dumps(scrubbed.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
     def _load_config(self) -> AgentConfig:
         if self.config_file.exists():
             try:
                 raw = json.loads(self.config_file.read_text(encoding="utf-8"))
                 cfg = AgentConfig.model_validate(raw)
+                migrated = False
                 if not cfg.workspace_dir:
                     cfg.workspace_dir = self.default_workspace
+                if cfg.api_key_override and not is_masked_or_empty(cfg.api_key_override):
+                    self._secrets.set_secret("provider:__override__", cfg.api_key_override.strip())
+                    migrated = True
+                cfg.api_key_override = self._secrets.get_secret("provider:__override__")
+                for pid, ucfg in cfg.provider_configs.items():
+                    key_name = f"provider:{pid}"
+                    if ucfg.api_key and not is_masked_or_empty(ucfg.api_key):
+                        self._secrets.set_secret(key_name, ucfg.api_key.strip())
+                        migrated = True
+                    ucfg.api_key = self._secrets.get_secret(key_name)
+                if migrated:
+                    self._write_scrubbed_config(cfg)
                 return cfg
             except Exception:
                 pass
         cfg = AgentConfig(workspace_dir=self.default_workspace)
-        self.config_file.write_text(
-            json.dumps(cfg.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        self._write_scrubbed_config(cfg)
         return cfg
 
     def get_config(self) -> AgentConfig:
         with self._lock:
             return self._config.model_copy(deep=True)
 
-    def save_config(self, cfg: AgentConfig) -> AgentConfig:
-        if not cfg.workspace_dir.strip():
-            cfg.workspace_dir = self.default_workspace
-        cfg.max_steps = max(1, min(100, int(cfg.max_steps)))
-        cfg.max_tokens = max(256, min(262144, int(cfg.max_tokens)))
+    def get_config_masked(self) -> AgentConfig:
         with self._lock:
-            self._config = cfg.model_copy(deep=True)
-            self.config_file.write_text(
-                json.dumps(self._config.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
+            masked = self._config.model_copy(deep=True)
+        masked.api_key_override = mask_secret(masked.api_key_override)
+        for ucfg in masked.provider_configs.values():
+            ucfg.api_key = mask_secret(ucfg.api_key)
+        return masked
+
+    def save_config(self, cfg: AgentConfig) -> AgentConfig:
+        next_cfg = cfg.model_copy(deep=True)
+        if not next_cfg.workspace_dir.strip():
+            next_cfg.workspace_dir = self.default_workspace
+        next_cfg.max_steps = max(1, min(100, int(next_cfg.max_steps)))
+        next_cfg.max_tokens = max(256, min(262144, int(next_cfg.max_tokens)))
+        with self._lock:
+            if next_cfg.api_key_override == CLEAR_SECRET_SENTINEL:
+                self._secrets.delete_secret("provider:__override__")
+                next_cfg.api_key_override = ""
+            elif is_masked_or_empty(next_cfg.api_key_override):
+                next_cfg.api_key_override = (
+                    self._config.api_key_override or self._secrets.get_secret("provider:__override__")
+                )
+            else:
+                next_cfg.api_key_override = next_cfg.api_key_override.strip()
+                self._secrets.set_secret("provider:__override__", next_cfg.api_key_override)
+
+            for pid, ucfg in next_cfg.provider_configs.items():
+                key_name = f"provider:{pid}"
+                if ucfg.api_key == CLEAR_SECRET_SENTINEL:
+                    self._secrets.delete_secret(key_name)
+                    ucfg.api_key = ""
+                elif is_masked_or_empty(ucfg.api_key):
+                    prev_ucfg = self._config.provider_configs.get(pid)
+                    ucfg.api_key = (prev_ucfg.api_key if prev_ucfg else "") or self._secrets.get_secret(key_name)
+                else:
+                    ucfg.api_key = ucfg.api_key.strip()
+                    self._secrets.set_secret(key_name, ucfg.api_key)
+
+            self._config = next_cfg
+            self._write_scrubbed_config(self._config)
             return self._config.model_copy(deep=True)
 
     def resolve_endpoint(self, base_endpoint: EndpointInfo) -> EndpointInfo:
@@ -214,14 +274,103 @@ class AgentHarness:
             warnings.extend(mcp_errors)
         return schemas, warnings
 
+    def get_workspace_trust(self, workspace: Optional[str] = None) -> dict[str, Any]:
+        cfg = self.get_config()
+        raw_ws = (workspace or cfg.workspace_dir or self.default_workspace).strip()
+        try:
+            ws_resolved = str(Path(raw_ws).expanduser().resolve())
+        except OSError:
+            ws_resolved = raw_ws
+        instr_files = [p.name for p in find_project_instruction_files(Path(ws_resolved))] if Path(ws_resolved).exists() else []
+        trusted_norm = {
+            str(Path(t).expanduser().resolve())
+            for t in cfg.trusted_workspaces
+            if str(t).strip()
+        }
+        trusted = ws_resolved in trusted_norm
+        has_instructions = len(instr_files) > 0
+        return {
+            "workspace": ws_resolved,
+            "has_instructions": has_instructions,
+            "instruction_files": instr_files,
+            "trusted": trusted,
+            "requires_confirmation": has_instructions and not trusted,
+        }
+
+    def trust_workspace(self, workspace: str, trusted: bool = True) -> dict[str, Any]:
+        try:
+            ws_resolved = str(Path(workspace).expanduser().resolve())
+        except OSError:
+            ws_resolved = workspace.strip()
+        cfg = self.get_config()
+        existing = [
+            str(Path(t).expanduser().resolve())
+            for t in cfg.trusted_workspaces
+            if str(t).strip()
+        ]
+        if trusted:
+            if ws_resolved and ws_resolved not in existing:
+                existing.append(ws_resolved)
+        else:
+            existing = [t for t in existing if t != ws_resolved]
+        cfg.trusted_workspaces = existing
+        self.save_config(cfg)
+        return self.get_workspace_trust(ws_resolved)
+
+    def is_tool_approved(self, session_id: str, tool_name: str) -> bool:
+        if tool_name == "read":
+            return True
+        if tool_name not in ("bash", "write", "edit"):
+            return True
+        cfg = self.get_config()
+        if cfg.tool_approvals.get(tool_name, "ask") == "allow":
+            return True
+        with self._lock:
+            return tool_name in self._session_allowed_tools.get(session_id, set())
+
+    def list_pending_approvals(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(v) for v in self._pending_approval_meta.values()]
+
+    def resolve_approval(
+        self,
+        approval_id: str,
+        decision: Literal["deny", "allow_once", "allow_session", "allow_always"],
+    ) -> bool:
+        with self._lock:
+            fut = self._pending_approvals.get(approval_id)
+            meta = self._pending_approval_meta.get(approval_id)
+        if fut is None or meta is None:
+            return False
+
+        session_id = str(meta.get("session_id") or "")
+        tool_name = str(meta.get("tool") or "")
+        if decision == "allow_session" and session_id and tool_name:
+            with self._lock:
+                self._session_allowed_tools.setdefault(session_id, set()).add(tool_name)
+        elif decision == "allow_always" and tool_name in ("bash", "write", "edit"):
+            cfg = self.get_config()
+            cfg.tool_approvals[tool_name] = "allow"
+            self.save_config(cfg)
+
+        if not fut.done():
+            fut.set_result(decision)
+        return True
+
     async def preview_system_prompt(self, workspace: Optional[str] = None) -> tuple[str, list[dict[str, Any]], list[str]]:
         cfg = self.get_config()
         ws = (workspace or cfg.workspace_dir or self.default_workspace).strip()
         tools, warnings = await self.collect_tools()
+        trust = self.get_workspace_trust(ws)
+        if trust["requires_confirmation"]:
+            warnings.append(
+                f"Workspace no verificado con {', '.join(trust['instruction_files'])}: instrucciones del proyecto omitidas hasta confirmar."
+            )
         rendered = self.prompts.render_system_prompt(
             workspace=ws,
             tools_summary=describe_tools(tools),
             extra_note=cfg.extra_system_note,
+            include_project_instructions=bool(trust["trusted"]),
         )
         return rendered, tools, warnings
 
@@ -630,10 +779,15 @@ class AgentHarness:
         self.sessions.save_session(session)
 
         tools, mcp_warnings = await self.collect_tools()
+        trust_info = self.get_workspace_trust(str(ws_path))
+        if trust_info["requires_confirmation"]:
+            yield {"type": "workspace_trust_required", **trust_info}
+
         system_prompt = self.prompts.render_system_prompt(
             workspace=str(ws_path),
             tools_summary=describe_tools(tools),
             extra_note=cfg.extra_system_note,
+            include_project_instructions=bool(trust_info["trusted"]),
         )
         yield {
             "type": "system_prompt",
@@ -741,7 +895,53 @@ class AgentHarness:
                         }
 
                         if fn_name in ("read", "write", "edit", "bash"):
-                            ok, output = await execute_core_tool(ws_path, fn_name, parsed_args)
+                            approved = self.is_tool_approved(session_id, fn_name)
+                            if not approved:
+                                loop = asyncio.get_running_loop()
+                                approval_id = uuid.uuid4().hex[:12]
+                                fut: asyncio.Future[str] = loop.create_future()
+                                meta = {
+                                    "approval_id": approval_id,
+                                    "session_id": session_id,
+                                    "tool": fn_name,
+                                    "arguments": parsed_args,
+                                }
+                                with self._lock:
+                                    self._pending_approvals[approval_id] = fut
+                                    self._pending_approval_meta[approval_id] = meta
+
+                                yield {"type": "approval_required", **meta}
+
+                                decision = "deny"
+                                try:
+                                    abort_task = asyncio.create_task(abort_ev.wait())
+                                    done_tasks, pending_tasks = await asyncio.wait(
+                                        {fut, abort_task},
+                                        timeout=300.0,
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+                                    for p in pending_tasks:
+                                        p.cancel()
+                                    if fut in done_tasks and not fut.cancelled():
+                                        decision = fut.result()
+                                finally:
+                                    with self._lock:
+                                        self._pending_approvals.pop(approval_id, None)
+                                        self._pending_approval_meta.pop(approval_id, None)
+
+                                approved = decision in ("allow_once", "allow_session", "allow_always")
+
+                            if approved:
+                                latest_cfg = self.get_config()
+                                ok, output = await execute_core_tool(
+                                    ws_path,
+                                    fn_name,
+                                    parsed_args,
+                                    allowed_paths=latest_cfg.allowed_paths,
+                                )
+                            else:
+                                ok = False
+                                output = f"Ejecución de `{fn_name}` denegada por el usuario."
                         else:
                             ok, output = await self.mcp.call_tool(fn_name, parsed_args)
 

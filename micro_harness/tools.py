@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 MAX_READ_CHARS = 36000
 MAX_BASH_CHARS = 24000
@@ -22,7 +22,7 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Ruta relativa al workspace o absoluta."},
+                    "path": {"type": "string", "description": "Ruta relativa al workspace (o dentro de carpetas permitidas)."},
                     "offset": {"type": "integer", "description": "Línea inicial (1-indexed). Por defecto 1."},
                     "limit": {"type": "integer", "description": "Máximo de líneas a leer. Por defecto 250."},
                 },
@@ -79,15 +79,36 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
-def _resolve_path(workspace: Path, raw_path: str) -> Path:
+def _resolve_path(
+    workspace: Path,
+    raw_path: str,
+    allowed_paths: Optional[list[str]] = None,
+) -> Path:
+    ws_root = workspace.expanduser().resolve()
     p = Path(raw_path).expanduser()
-    if p.is_absolute():
-        return p.resolve()
-    return (workspace / p).resolve()
+    target = p.resolve() if p.is_absolute() else (ws_root / p).resolve()
+
+    permitted_roots = [ws_root]
+    for extra in allowed_paths or []:
+        clean = str(extra or "").strip()
+        if clean:
+            permitted_roots.append(Path(clean).expanduser().resolve())
+
+    if not any(target.is_relative_to(root) for root in permitted_roots):
+        raise PermissionError(
+            f"Ruta fuera del workspace permitido: {raw_path!r} ({target})"
+        )
+    return target
 
 
-def tool_read(workspace: Path, path: str, offset: int = 1, limit: int = 250) -> tuple[bool, str]:
-    target = _resolve_path(workspace, path)
+def tool_read(
+    workspace: Path,
+    path: str,
+    offset: int = 1,
+    limit: int = 250,
+    allowed_paths: Optional[list[str]] = None,
+) -> tuple[bool, str]:
+    target = _resolve_path(workspace, path, allowed_paths=allowed_paths)
     if not target.exists():
         return False, f"Archivo no encontrado: {target}"
     if not target.is_file():
@@ -114,8 +135,13 @@ def tool_read(workspace: Path, path: str, offset: int = 1, limit: int = 250) -> 
     return True, f"{header}\n{body}"
 
 
-def tool_write(workspace: Path, path: str, content: str) -> tuple[bool, str]:
-    target = _resolve_path(workspace, path)
+def tool_write(
+    workspace: Path,
+    path: str,
+    content: str,
+    allowed_paths: Optional[list[str]] = None,
+) -> tuple[bool, str]:
+    target = _resolve_path(workspace, path, allowed_paths=allowed_paths)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     line_count = len(content.splitlines())
@@ -123,8 +149,14 @@ def tool_write(workspace: Path, path: str, content: str) -> tuple[bool, str]:
     return True, f"Escrito {target} ({line_count} líneas, {byte_count} bytes)."
 
 
-def tool_edit(workspace: Path, path: str, old_text: str, new_text: str) -> tuple[bool, str]:
-    target = _resolve_path(workspace, path)
+def tool_edit(
+    workspace: Path,
+    path: str,
+    old_text: str,
+    new_text: str,
+    allowed_paths: Optional[list[str]] = None,
+) -> tuple[bool, str]:
+    target = _resolve_path(workspace, path, allowed_paths=allowed_paths)
     if not target.exists() or not target.is_file():
         return False, f"Archivo no encontrado: {target}"
 
@@ -187,7 +219,12 @@ def _run_bash_sync(workspace: Path, command: str, timeout: int) -> tuple[bool, s
         return False, f"Error ejecutando comando: {exc}"
 
 
-async def execute_core_tool(workspace: Path, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+async def execute_core_tool(
+    workspace: Path,
+    name: str,
+    arguments: dict[str, Any],
+    allowed_paths: Optional[list[str]] = None,
+) -> tuple[bool, str]:
     try:
         if name == "read":
             return await asyncio.to_thread(
@@ -196,6 +233,7 @@ async def execute_core_tool(workspace: Path, name: str, arguments: dict[str, Any
                 str(arguments.get("path") or ""),
                 int(arguments.get("offset") or 1),
                 int(arguments.get("limit") or 250),
+                allowed_paths,
             )
         if name == "write":
             return await asyncio.to_thread(
@@ -203,6 +241,7 @@ async def execute_core_tool(workspace: Path, name: str, arguments: dict[str, Any
                 workspace,
                 str(arguments.get("path") or ""),
                 str(arguments.get("content") or ""),
+                allowed_paths,
             )
         if name == "edit":
             return await asyncio.to_thread(
@@ -211,6 +250,7 @@ async def execute_core_tool(workspace: Path, name: str, arguments: dict[str, Any
                 str(arguments.get("path") or ""),
                 str(arguments.get("old_text") or ""),
                 str(arguments.get("new_text") or ""),
+                allowed_paths,
             )
         if name == "bash":
             return await asyncio.to_thread(

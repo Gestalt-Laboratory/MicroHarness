@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from micro_harness.__main__ import build_standalone_app
+from micro_harness.version import APP_VERSION as MICROHARNESS_VERSION
 from micro_harness.updater import (
     UpdateManager,
     is_newer_version,
@@ -64,7 +65,7 @@ def test_microharness_updates_endpoints_and_local_only(tmp_path: Path, monkeypat
     monkeypatch.setattr(updater, "_fetch_latest_release", fake_fetch)
 
     with TestClient(app, base_url="http://127.0.0.1:8787") as client:
-        assert client.get("/api/app/mode").json()["version"] == "1.0.1"
+        assert client.get("/api/app/mode").json()["version"] == MICROHARNESS_VERSION
         res = client.post("/api/updates/check").json()
         assert res["update_available"] is True
         assert res["latest_version"] == "1.5.0"

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import os
 import platform
@@ -19,6 +22,120 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
+
+# Base64-encoded 32-byte Ed25519 public key used to verify SHA256SUMS.sig when
+# release signing is enabled (can also be overridden via OMNILLM_UPDATE_PUBKEY).
+RELEASE_SIGNING_PUBLIC_KEY_B64 = ""
+
+# Pure-Python RFC 8032 Ed25519 verification constants
+_ED_Q = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_I = pow(2, (_ED_Q - 1) // 4, _ED_Q)
+
+
+def _ed_xrecover(y: int) -> int:
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_Q - 2, _ED_Q) % _ED_Q
+    x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+    if (x * x - xx) % _ED_Q != 0:
+        x = (x * _ED_I) % _ED_Q
+    if x & 1:
+        x = _ED_Q - x
+    return x
+
+
+_ED_BY = (4 * pow(5, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_BX = _ed_xrecover(_ED_BY)
+_ED_B = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_Q)
+
+
+def _ed_add(p: tuple[int, int, int, int], q: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q
+    a = ((y1 - x1) * (y2 - x2)) % _ED_Q
+    b = ((y1 + x1) * (y2 + x2)) % _ED_Q
+    c = (2 * t1 * t2 * _ED_D) % _ED_Q
+    d = (2 * z1 * z2) % _ED_Q
+    e = (b - a) % _ED_Q
+    f = (d - c) % _ED_Q
+    g = (d + c) % _ED_Q
+    h = (b + a) % _ED_Q
+    return ((e * f) % _ED_Q, (g * h) % _ED_Q, (f * g) % _ED_Q, (e * h) % _ED_Q)
+
+
+def _ed_scalarmult(p: tuple[int, int, int, int], e: int) -> tuple[int, int, int, int]:
+    acc = (0, 1, 1, 0)
+    cur = p
+    while e > 0:
+        if e & 1:
+            acc = _ed_add(acc, cur)
+        cur = _ed_add(cur, cur)
+        e >>= 1
+    return acc
+
+
+def _ed_decode_point(raw: bytes) -> Optional[tuple[int, int, int, int]]:
+    if len(raw) != 32:
+        return None
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    sign = raw[31] >> 7
+    if y >= _ED_Q:
+        return None
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_Q - 2, _ED_Q) % _ED_Q
+    if xx == 0:
+        if sign:
+            return None
+        x = 0
+    else:
+        x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+        if (x * x - xx) % _ED_Q != 0:
+            x = (x * _ED_I) % _ED_Q
+        if (x * x - xx) % _ED_Q != 0:
+            return None
+        if (x & 1) != sign:
+            x = _ED_Q - x
+    return (x, y, 1, (x * y) % _ED_Q)
+
+
+def verify_ed25519_signature(message: bytes, signature: bytes, public_key: bytes) -> bool:
+    """Verify an RFC 8032 Ed25519 signature using pure Python."""
+    if len(signature) != 64 or len(public_key) != 32:
+        return False
+    a_pt = _ed_decode_point(public_key)
+    r_bytes = signature[:32]
+    r_pt = _ed_decode_point(r_bytes)
+    s_int = int.from_bytes(signature[32:], "little")
+    if a_pt is None or r_pt is None or s_int >= _ED_L:
+        return False
+    h = int.from_bytes(hashlib.sha512(r_bytes + public_key + message).digest(), "little") % _ED_L
+    lhs = _ed_scalarmult(_ED_B, s_int)
+    rhs = _ed_add(r_pt, _ed_scalarmult(a_pt, h))
+    x1, y1, z1, _ = lhs
+    x2, y2, z2, _ = rhs
+    return (x1 * z2 - x2 * z1) % _ED_Q == 0 and (y1 * z2 - y2 * z1) % _ED_Q == 0
+
+
+def compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 256), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def parse_sha256sums(content: str) -> dict[str, str]:
+    """Parse standard `sha256sum` output lines into `{filename: hex_digest}`."""
+    out: dict[str, str] = {}
+    for line in (content or "").splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith("#"):
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", clean)
+        if m:
+            digest = m.group(1).lower()
+            fname = Path(m.group(2).strip()).name
+            out[fname] = digest
+    return out
 
 UpdateStatus = Literal[
     "idle",
@@ -162,6 +279,9 @@ class UpdateState(BaseModel):
     asset_name: str = ""
     asset_url: str = ""
     asset_size_bytes: int = 0
+    asset_sha256: str = ""
+    checksums_url: str = ""
+    checksums_sig_url: str = ""
     downloaded_bytes: int = 0
     download_progress_pct: float = 0.0
     status: UpdateStatus = "idle"
@@ -189,6 +309,7 @@ class UpdateManager:
         project_root: Optional[Path] = None,
         can_auto_install_fn: Optional[Callable[[], bool]] = None,
         shutdown_callback: Optional[Callable[[], None]] = None,
+        release_public_key_b64: Optional[str] = None,
     ) -> None:
         self.app_name = app_name
         self.current_version = current_version
@@ -201,6 +322,11 @@ class UpdateManager:
         self.project_root = project_root
         self.can_auto_install_fn = can_auto_install_fn
         self.shutdown_callback = shutdown_callback
+        self.release_public_key_b64 = (
+            release_public_key_b64
+            if release_public_key_b64 is not None
+            else (os.environ.get("OMNILLM_UPDATE_PUBKEY", "").strip() or RELEASE_SIGNING_PUBLIC_KEY_B64)
+        )
 
         self._lock = asyncio.Lock()
         self._startup_task: Optional[asyncio.Task[Any]] = None
@@ -344,8 +470,22 @@ class UpdateManager:
                 asset_name = str(chosen.get("name") or "") if chosen else ""
                 asset_url = str(chosen.get("browser_download_url") or "") if chosen else ""
                 asset_size = int(chosen.get("size") or 0) if chosen else 0
+                raw_digest = str(chosen.get("digest") or "") if chosen else ""
+                asset_sha256 = raw_digest[len("sha256:") :].lower() if raw_digest.lower().startswith("sha256:") else ""
                 if asset_url:
                     validate_release_asset_url(asset_url, self.github_repo)
+
+                checksums_url = ""
+                checksums_sig_url = ""
+                for a in assets:
+                    aname = str(a.get("name") or "")
+                    aurl = str(a.get("browser_download_url") or "")
+                    if not aurl:
+                        continue
+                    if aname in ("SHA256SUMS", "SHA256SUMS.txt") and not checksums_url:
+                        checksums_url = validate_release_asset_url(aurl, self.github_repo)
+                    elif aname == "SHA256SUMS.sig" and not checksums_sig_url:
+                        checksums_sig_url = validate_release_asset_url(aurl, self.github_repo)
 
                 newer = bool(clean_latest and is_newer_version(clean_latest, self.current_version))
                 self._state.latest_version = clean_latest or tag
@@ -356,6 +496,9 @@ class UpdateManager:
                 self._state.asset_name = asset_name
                 self._state.asset_url = asset_url
                 self._state.asset_size_bytes = asset_size
+                self._state.asset_sha256 = asset_sha256
+                self._state.checksums_url = checksums_url
+                self._state.checksums_sig_url = checksums_sig_url
                 self._state.update_available = newer
                 self._state.dismissed = bool(
                     newer and self._prefs.dismissed_version == self._state.latest_version and not force
@@ -374,6 +517,44 @@ class UpdateManager:
                 self._state.error = f"No se pudo comprobar actualizaciones: {exc}"
                 self._state.message = self._state.error
             return self.get_state()
+
+    async def _download_text_asset(self, url: str) -> bytes:
+        safe = validate_release_asset_url(url, self.github_repo)
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            resp = await client.get(safe, headers={"User-Agent": f"{self.app_name}/{self.current_version}"})
+            resp.raise_for_status()
+            return resp.content
+
+    async def _verify_downloaded_asset(self, part: Path, asset_name: str) -> None:
+        """Verify SHA256SUMS (and optional Ed25519 signature) before applying an update."""
+        expected_hash = ""
+        if self._state.checksums_url:
+            sums_bytes = await self._download_text_asset(self._state.checksums_url)
+            if self.release_public_key_b64:
+                if not self._state.checksums_sig_url:
+                    raise ValueError("La release no incluye firma SHA256SUMS.sig requerida.")
+                sig_raw = await self._download_text_asset(self._state.checksums_sig_url)
+                sig_bytes = sig_raw if len(sig_raw) == 64 else base64.b64decode(sig_raw.decode("utf-8").strip())
+                pk_bytes = base64.b64decode(self.release_public_key_b64.strip())
+                if not verify_ed25519_signature(sums_bytes, sig_bytes, pk_bytes):
+                    raise ValueError("Firma Ed25519 inválida en SHA256SUMS.sig.")
+            sums_map = parse_sha256sums(sums_bytes.decode("utf-8", errors="replace"))
+            expected_hash = sums_map.get(asset_name, "")
+            if not expected_hash:
+                raise ValueError(f"SHA256SUMS no contiene un hash para {asset_name}.")
+        elif self._state.asset_sha256 and not self.release_public_key_b64:
+            expected_hash = self._state.asset_sha256
+        else:
+            raise ValueError("La release no incluye SHA256SUMS para verificar la integridad del instalador.")
+
+        if self._state.asset_sha256 and not hmac.compare_digest(expected_hash, self._state.asset_sha256):
+            raise ValueError("El hash de SHA256SUMS no coincide con el digest reportado por GitHub.")
+
+        actual_hash = compute_file_sha256(part)
+        if not hmac.compare_digest(actual_hash, expected_hash):
+            raise ValueError(
+                f"Integridad SHA-256 fallida para {asset_name}: esperado {expected_hash}, obtenido {actual_hash}."
+            )
 
     async def apply_update(self) -> UpdateState:
         async with self._lock:
@@ -404,6 +585,7 @@ class UpdateManager:
             self._state.download_progress_pct = 0.0
             self._state.downloaded_bytes = 0
             self._state.message = f"Descargando {self._state.asset_name}..."
+            part: Optional[Path] = None
             try:
                 safe_url = validate_release_asset_url(self._state.asset_url, self.github_repo)
                 target = safe_download_target(self.updates_dir, self._state.asset_name)
@@ -429,6 +611,10 @@ class UpdateManager:
                                 self._state.downloaded_bytes = written
                                 if total > 0:
                                     self._state.download_progress_pct = min(100.0, round((written / total) * 100.0, 1))
+
+                self._state.message = f"Verificando integridad de {self._state.asset_name}..."
+                await self._verify_downloaded_asset(part, self._state.asset_name)
+
                 part.replace(target)
                 self._state.download_progress_pct = 100.0
 
@@ -447,6 +633,8 @@ class UpdateManager:
 
                     asyncio.create_task(_delayed_exit())
             except Exception as exc:
+                if part is not None:
+                    part.unlink(missing_ok=True)
                 self._state.status = "error"
                 self._state.error = f"Error al actualizar: {exc}"
                 self._state.message = self._state.error

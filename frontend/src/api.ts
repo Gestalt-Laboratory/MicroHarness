@@ -10,6 +10,7 @@ import {
   ClientConfigResult,
   ClientsStatus,
   DownloadTask,
+  EngineCompatibleModelsResponse,
   EngineId,
   EngineInstallCatalogItem,
   EngineInstallJob,
@@ -25,9 +26,11 @@ import {
   ModelFolder,
   ModelPreset,
   ServerState,
+  StrataPreset,
   SystemInfo,
   TelemetrySnapshot,
   UpdateState,
+  WorkspaceTrustInfo,
 } from './types'
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -53,6 +56,7 @@ export const DEFAULT_LAUNCH_CONFIG: LaunchConfig = {
   model_path: '',
   model_name: '',
   host: '127.0.0.1',
+  allow_external: false,
   port: 8080,
   api_key: '',
   max_context: 262144,
@@ -105,6 +109,7 @@ export const api = {
   installEngine: (engineId: EngineId) =>
     request<EngineInstallJob>(`/api/engines/install/${engineId}`, { method: 'POST' }),
   getEngineInstallJobs: () => request<EngineInstallJob[]>('/api/engines/install/jobs'),
+  getStrataPresets: () => request<StrataPreset[]>('/api/engines/strata/presets'),
   previewEngine: (config: LaunchConfig) =>
     request<EnginePreviewResponse>('/api/engines/preview', {
       method: 'POST',
@@ -120,6 +125,10 @@ export const api = {
   clearLogs: () => request<{ status: string }>('/api/logs/clear', { method: 'POST' }),
 
   getLocalModels: () => request<LocalModel[]>('/api/models/local'),
+  getCompatibleModels: (engine: EngineId, refresh = false) => {
+    const params = new URLSearchParams({ engine, refresh: String(refresh) })
+    return request<EngineCompatibleModelsResponse>(`/api/models/compatible?${params.toString()}`)
+  },
   rescanModels: () => request<LocalModel[]>('/api/models/rescan', { method: 'POST' }),
   getFolders: () => request<ModelFolder[]>('/api/folders'),
   addFolder: (path: string, label = '') =>
@@ -256,6 +265,23 @@ export const api = {
     request<AgentSession>(`/api/agent/sessions/${id}/compact`, { method: 'POST' }),
   agentAbortSession: (id: string) =>
     request<{ aborted: boolean }>(`/api/agent/sessions/${id}/abort`, { method: 'POST' }),
+  agentGetWorkspaceTrust: (workspace?: string) =>
+    request<WorkspaceTrustInfo>(
+      `/api/agent/workspace/trust${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ''}`,
+    ),
+  agentSetWorkspaceTrust: (workspace: string, trusted: boolean) =>
+    request<WorkspaceTrustInfo>('/api/agent/workspace/trust', {
+      method: 'POST',
+      body: JSON.stringify({ workspace, trusted }),
+    }),
+  agentRespondApproval: (
+    approvalId: string,
+    decision: 'deny' | 'allow_once' | 'allow_session' | 'allow_always',
+  ) =>
+    request<{ ok: boolean }>(`/api/agent/approvals/${encodeURIComponent(approvalId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    }),
 
   getUpdateStatus: () => request<UpdateState>('/api/updates/status'),
   checkUpdates: () => request<UpdateState>('/api/updates/check', { method: 'POST' }),

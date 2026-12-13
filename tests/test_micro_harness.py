@@ -37,6 +37,11 @@ async def test_core_tools_and_prompts_transparency(tmp_path: Path):
     assert ok_b and "ok_bash" in out_b
 
     harness.prompts.save_prompt("tool_guidelines", "MI_GUIA_PERSONALIZADA")
+    rendered_untrusted, _, _ = await harness.preview_system_prompt(str(ws))
+    assert "MI_GUIA_PERSONALIZADA" in rendered_untrusted
+    assert "Usa pytest siempre." not in rendered_untrusted
+
+    harness.trust_workspace(str(ws), trusted=True)
     rendered, tools, _ = await harness.preview_system_prompt(str(ws))
     assert "MI_GUIA_PERSONALIZADA" in rendered
     assert "Usa pytest siempre." in rendered

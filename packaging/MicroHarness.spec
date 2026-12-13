@@ -1,9 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent
+APP_VERSION = os.environ.get("MICROHARNESS_VERSION", "1.0.2")
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 
@@ -102,8 +104,8 @@ if IS_MAC:
         info_plist={
             "CFBundleDisplayName": "MicroHarness",
             "CFBundleName": "MicroHarness",
-            "CFBundleShortVersionString": "1.0.0",
-            "CFBundleVersion": "1.0.0",
+            "CFBundleShortVersionString": APP_VERSION,
+            "CFBundleVersion": APP_VERSION,
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "13.0",
         },

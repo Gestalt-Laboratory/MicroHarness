@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build standalone MicroHarness.app and MicroHarness-<version>-macos-<arch>.dmg
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${MICROHARNESS_VERSION:-${OMNILLM_VERSION:-1.0.1}}"
+VERSION="${MICROHARNESS_VERSION:-${OMNILLM_VERSION:-1.0.2}}"
 ARCH="$(uname -m)"
 PY_BIN="${PYTHON_BIN:-$ROOT_DIR/.venv/bin/python}"
 

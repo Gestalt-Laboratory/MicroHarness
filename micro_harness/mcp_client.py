@@ -9,10 +9,42 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Mapping, Optional
 
 import httpx
 from pydantic import BaseModel, Field
+
+MCP_SAFE_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "USER",
+        "USERNAME",
+        "SHELL",
+        "TERM",
+        "PATHEXT",
+        "WINDIR",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_PATH",
+    }
+)
 
 
 class MCPServerConfig(BaseModel):
@@ -22,9 +54,25 @@ class MCPServerConfig(BaseModel):
     command: str = ""
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
+    inherit_env: bool = False
     url: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
     timeout_s: float = 20.0
+
+
+def build_mcp_env(
+    server: MCPServerConfig,
+    base_environ: Optional[Mapping[str, str]] = None,
+) -> dict[str, str]:
+    """Build a minimal environment for an MCP stdio server unless inherit_env=True."""
+    src = os.environ if base_environ is None else base_environ
+    if server.inherit_env:
+        env = {str(k): str(v) for k, v in src.items()}
+    else:
+        env = {str(k): str(v) for k, v in src.items() if str(k).upper() in MCP_SAFE_ENV_KEYS}
+    for k, v in (server.env or {}).items():
+        env[str(k)] = str(v)
+    return env
 
 
 class DiscoveredMCPTool(BaseModel):
@@ -88,8 +136,7 @@ def _stdio_exchange_sync(
 
     resolved_cmd = shutil.which(cmd) or cmd
     argv = [resolved_cmd, *(server.args or [])]
-    env = os.environ.copy()
-    env.update(server.env or {})
+    env = build_mcp_env(server)
 
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.PIPE,

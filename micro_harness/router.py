@@ -16,6 +16,7 @@ from micro_harness.providers import (
     get_provider_info,
     test_provider_connection,
 )
+from micro_harness.secrets import is_masked_or_empty
 from micro_harness.tools import CORE_TOOL_SCHEMAS
 
 
@@ -37,6 +38,15 @@ class CreateSessionBody(BaseModel):
 class RunTurnBody(BaseModel):
     message: str
     workspace: Optional[str] = None
+
+
+class WorkspaceTrustBody(BaseModel):
+    workspace: str
+    trusted: bool = True
+
+
+class ToolApprovalBody(BaseModel):
+    decision: Literal["deny", "allow_once", "allow_session", "allow_always"]
 
 
 def create_agent_router(
@@ -68,7 +78,7 @@ def create_agent_router(
 
     @router.get("/providers")
     async def list_providers() -> dict[str, Any]:
-        cfg = harness.get_config()
+        cfg = harness.get_config_masked()
         base_ep = endpoint_provider()
         return {
             "active_provider": cfg.active_provider,
@@ -91,9 +101,10 @@ def create_agent_router(
             or (ucfg.base_url if ucfg else "")
             or (pinfo.default_base_url if pinfo else "")
         )
+        incoming_key = body.api_key if body else None
         api_key = (
-            body.api_key
-            if (body and body.api_key is not None)
+            incoming_key
+            if (incoming_key is not None and not is_masked_or_empty(incoming_key))
             else (ucfg.api_key if ucfg else "")
         )
         api_format = (
@@ -112,11 +123,31 @@ def create_agent_router(
 
     @router.get("/config")
     async def get_config() -> AgentConfig:
-        return harness.get_config()
+        return harness.get_config_masked()
 
     @router.put("/config")
     async def update_config(cfg: AgentConfig) -> AgentConfig:
-        return harness.save_config(cfg)
+        harness.save_config(cfg)
+        return harness.get_config_masked()
+
+    @router.get("/workspace/trust")
+    async def get_workspace_trust(workspace: Optional[str] = Query(default=None)) -> dict[str, Any]:
+        return harness.get_workspace_trust(workspace)
+
+    @router.post("/workspace/trust")
+    async def set_workspace_trust(body: WorkspaceTrustBody) -> dict[str, Any]:
+        return harness.trust_workspace(body.workspace, trusted=body.trusted)
+
+    @router.get("/approvals")
+    async def list_approvals() -> list[dict[str, Any]]:
+        return harness.list_pending_approvals()
+
+    @router.post("/approvals/{approval_id}")
+    async def respond_approval(approval_id: str, body: ToolApprovalBody) -> dict[str, bool]:
+        ok = harness.resolve_approval(approval_id, body.decision)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Solicitud de aprobación no encontrada")
+        return {"ok": True}
 
     @router.get("/prompts")
     async def list_prompts() -> list[dict[str, Any]]:

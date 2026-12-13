@@ -36,7 +36,9 @@ import {
   MCPServerConfig,
   ProviderUserConfig,
   ServerState,
+  ToolApprovalRequest,
   UpdateState,
+  WorkspaceTrustInfo,
 } from '../types'
 
 interface AgentPageProps {
@@ -65,6 +67,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
     model: '',
     api_format: null,
   })
+  const [providerKeyMask, setProviderKeyMask] = useState('')
   const [discoveredModelsByProvider, setDiscoveredModelsByProvider] = useState<Record<string, string[]>>({})
   const [testingProvider, setTestingProvider] = useState(false)
   const [providerTestMsg, setProviderTestMsg] = useState<{ ok: boolean; text: string } | null>(null)
@@ -89,6 +92,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
   const [newMcpCommand, setNewMcpCommand] = useState('')
   const [newMcpArgs, setNewMcpArgs] = useState('')
   const [newMcpUrl, setNewMcpUrl] = useState('')
+  const [newMcpInheritEnv, setNewMcpInheritEnv] = useState(false)
 
   // Sessions & chat stream
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
@@ -102,6 +106,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
   const [browseWorkspaceOpen, setBrowseWorkspaceOpen] = useState(false)
   const [updateState, setUpdateState] = useState<UpdateState | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [workspaceTrust, setWorkspaceTrust] = useState<WorkspaceTrustInfo | null>(null)
+  const [pendingApproval, setPendingApproval] = useState<ToolApprovalRequest | null>(null)
 
   const bottomRef = useRef<HTMLDivElement>(null)
 
@@ -131,15 +137,21 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
     const uCfg = cfg.provider_configs?.[activePid]
     setProviderForm({
       base_url: uCfg?.base_url ?? pMeta?.default_base_url ?? '',
-      api_key: uCfg?.api_key ?? '',
+      api_key: '',
       model: uCfg?.model ?? pMeta?.default_model ?? '',
       api_format: uCfg?.api_format ?? pMeta?.api_format ?? 'openai',
     })
+    setProviderKeyMask(uCfg?.api_key || '')
     setPrompts(pr)
     setMcpServers(mcp)
     setMcpJsonDraft(JSON.stringify(mcp, null, 2))
     setSessions(sessList)
     if (tInfo) setToolsInfo(tInfo)
+
+    const wsTarget = activeSession?.workspace || cfg.workspace_dir
+    if (wsTarget) {
+      api.agentGetWorkspaceTrust(wsTarget).then(setWorkspaceTrust).catch(() => {})
+    }
 
     if (!activeSession && sessList.length > 0) {
       const full = await api.agentGetSession(sessList[0].id).catch(() => null)
@@ -153,10 +165,11 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
     const existing = config?.provider_configs?.[p.id]
     setProviderForm({
       base_url: existing?.base_url || p.default_base_url,
-      api_key: existing?.api_key || '',
+      api_key: '',
       model: existing?.model || '',
       api_format: existing?.api_format || p.api_format,
     })
+    setProviderKeyMask(existing?.api_key || '')
   }
 
   const handleSaveAndActivateProvider = async () => {
@@ -172,6 +185,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
     }
     const saved = await api.agentSaveConfig(nextCfg)
     setConfig(saved)
+    setProviderKeyMask(saved.provider_configs?.[selectedProviderId]?.api_key || '')
+    setProviderForm((p) => ({ ...p, api_key: '' }))
     setStatus(await api.agentStatus())
     flash(`Servicio '${selectedProviderId}' activado correctamente.`)
   }
@@ -231,6 +246,12 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
       setProviderTestMsg({ ok: false, text: e instanceof Error ? e.message : 'Error detectando OmniLLm' })
     }
   }
+
+  useEffect(() => {
+    const wsTarget = activeSession?.workspace || config?.workspace_dir
+    if (!wsTarget) return
+    api.agentGetWorkspaceTrust(wsTarget).then(setWorkspaceTrust).catch(() => {})
+  }, [activeSession?.workspace, config?.workspace_dir])
 
   useEffect(() => {
     refreshAgentState().catch(() => {})
@@ -358,6 +379,10 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
             const t = ev.type
             if (t === 'step_start') {
               setCurrentStepLabel(`Paso ${ev.step}/${ev.max_steps}`)
+            } else if (t === 'workspace_trust_required') {
+              setWorkspaceTrust(ev as WorkspaceTrustInfo)
+            } else if (t === 'approval_required') {
+              setPendingApproval(ev as ToolApprovalRequest)
             } else if (t === 'thinking_delta') {
               appendDelta('thinking', ev.delta || '')
             } else if (t === 'text_delta') {
@@ -372,6 +397,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                 },
               ])
             } else if (t === 'tool_result') {
+              setPendingApproval(null)
               setLiveItems((prev) => [
                 ...prev,
                 {
@@ -408,6 +434,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
       ])
     } finally {
       setStreaming(false)
+      setPendingApproval(null)
       setCurrentStepLabel('')
       setLiveItems([])
     }
@@ -444,6 +471,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
       command: newMcpTransport === 'stdio' ? newMcpCommand.trim() : '',
       args: newMcpTransport === 'stdio' && newMcpArgs.trim() ? newMcpArgs.trim().split(/\s+/) : [],
       env: {},
+      inherit_env: newMcpInheritEnv,
       url: newMcpTransport === 'http' ? newMcpUrl.trim() : '',
       headers: {},
       timeout_s: 20,
@@ -453,6 +481,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
     setNewMcpCommand('')
     setNewMcpArgs('')
     setNewMcpUrl('')
+    setNewMcpInheritEnv(false)
   }
 
   const handleSaveConfig = async (next: AgentConfig) => {
@@ -710,6 +739,96 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
               <div ref={bottomRef} />
             </div>
 
+            {workspaceTrust?.requires_confirmation && (
+              <div className="alert-banner" style={{ padding: '8px 12px', fontSize: 12.5, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <span>
+                  Este workspace incluye <code className="mono">{workspaceTrust.instruction_files.join(', ')}</code> y aún no es de confianza; sus instrucciones se omiten hasta que lo apruebes.
+                </span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    type="button"
+                    onClick={async () => {
+                      const updated = await api.agentSetWorkspaceTrust(workspaceTrust.workspace, true)
+                      setWorkspaceTrust(updated)
+                      setConfig(await api.agentGetConfig())
+                      flash('Workspace marcado como de confianza.')
+                    }}
+                  >
+                    Confiar en este workspace
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {pendingApproval && (
+              <div
+                style={{
+                  border: '1px solid var(--amber)',
+                  borderRadius: 8,
+                  padding: '10px 12px',
+                  background: 'rgba(245, 158, 11, 0.08)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  Confirmación requerida para <code className="mono">{pendingApproval.tool}</code>
+                </div>
+                <pre className="mono" style={{ margin: 0, fontSize: 11.5, maxHeight: 120, overflowY: 'auto', whiteSpace: 'pre-wrap' }}>
+                  {JSON.stringify(pendingApproval.arguments, null, 2)}
+                </pre>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    type="button"
+                    onClick={async () => {
+                      const id = pendingApproval.approval_id
+                      setPendingApproval(null)
+                      await api.agentRespondApproval(id, 'allow_once')
+                    }}
+                  >
+                    Permitir una vez
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    onClick={async () => {
+                      const id = pendingApproval.approval_id
+                      setPendingApproval(null)
+                      await api.agentRespondApproval(id, 'allow_session')
+                    }}
+                  >
+                    Permitir en esta sesión
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    onClick={async () => {
+                      const id = pendingApproval.approval_id
+                      setPendingApproval(null)
+                      await api.agentRespondApproval(id, 'allow_always')
+                      setConfig(await api.agentGetConfig())
+                    }}
+                  >
+                    Permitir siempre
+                  </button>
+                  <button
+                    className="btn btn-sm btn-danger"
+                    type="button"
+                    onClick={async () => {
+                      const id = pendingApproval.approval_id
+                      setPendingApproval(null)
+                      await api.agentRespondApproval(id, 'deny')
+                    }}
+                  >
+                    Denegar
+                  </button>
+                </div>
+              </div>
+            )}
+
             {!endpointReady && (
               <div className="alert-banner" style={{ padding: '8px 12px', fontSize: 12.5 }}>
                 <span>{status?.reason || 'Configura un Servicio de IA local o en la nube para comenzar.'}</span>
@@ -899,7 +1018,11 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                     className="input mono"
                     value={providerForm.api_key}
                     onChange={(e) => setProviderForm((p) => ({ ...p, api_key: e.target.value }))}
-                    placeholder={selectedProviderMeta.api_key_placeholder}
+                    placeholder={
+                      providerKeyMask
+                        ? `Guardada: ${providerKeyMask} (vacío = mantener)`
+                        : selectedProviderMeta.api_key_placeholder
+                    }
                   />
                 </div>
                 <div className="field">
@@ -1100,6 +1223,17 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
                   </div>
                 </div>
 
+                {newMcpTransport === 'stdio' && (
+                  <label className="toggle-row" style={{ marginBottom: 12, fontSize: 12.5 }}>
+                    <input
+                      type="checkbox"
+                      checked={newMcpInheritEnv}
+                      onChange={(e) => setNewMcpInheritEnv(e.target.checked)}
+                    />
+                    <span>Heredar variables de entorno del sistema (desactivado por defecto para proteger claves API)</span>
+                  </label>
+                )}
+
                 {mcpTestResult && (
                   <div className="pill info mono" style={{ marginBottom: 10 }}>
                     {mcpTestResult}
@@ -1265,6 +1399,48 @@ export const AgentPage: React.FC<AgentPageProps> = ({ serverState, standalone = 
               />
               <span>Habilitar servidores MCP</span>
             </label>
+          </div>
+
+          <div className="form-grid" style={{ gap: 14, marginTop: 14 }}>
+            {(['bash', 'write', 'edit'] as const).map((toolKey) => (
+              <div className="field" key={toolKey}>
+                <label>Permiso para herramienta <code className="mono">{toolKey}</code></label>
+                <select
+                  className="select"
+                  value={config.tool_approvals?.[toolKey] ?? 'ask'}
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      tool_approvals: {
+                        ...(config.tool_approvals || { bash: 'ask', write: 'ask', edit: 'ask' }),
+                        [toolKey]: e.target.value as 'ask' | 'allow',
+                      },
+                    })
+                  }
+                >
+                  <option value="ask">Preguntar antes de ejecutar</option>
+                  <option value="allow">Permitir siempre</option>
+                </select>
+              </div>
+            ))}
+            <div className="field" style={{ gridColumn: '1 / -1' }}>
+              <label>Carpetas adicionales permitidas fuera del workspace (una ruta por línea)</label>
+              <textarea
+                className="textarea mono"
+                rows={3}
+                placeholder="/ruta/adicional/solo-si-es-necesario"
+                value={(config.allowed_paths || []).join('\n')}
+                onChange={(e) =>
+                  setConfig({
+                    ...config,
+                    allowed_paths: e.target.value
+                      .split(/\r?\n/)
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  })
+                }
+              />
+            </div>
           </div>
         </div>
 
