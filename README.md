@@ -74,3 +74,9 @@ python -m micro_harness --serve --port 8787
 - **Sección de Herramientas Open Source:** [cbrian.es/#herramientas](https://cbrian.es/#herramientas)
 - **Artículo técnico en el blog:** [MicroHarness en blog.cbrian.es](https://blog.cbrian.es/microharness-harness-agentico-ligero-transparente-mcp.html)
 - **Implantación privada y agentes MCP a medida:** [cbrian.es/#contacto](https://cbrian.es/#contacto)
+
+---
+
+## Licencia
+
+**MicroHarness** se distribuye bajo la licencia **Apache License 2.0**. Consulta los archivos [LICENSE](LICENSE) y [NOTICE](NOTICE) para más detalles.
