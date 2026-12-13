@@ -5,7 +5,7 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent
-APP_VERSION = os.environ.get("MICROHARNESS_VERSION", "1.0.3")
+APP_VERSION = os.environ.get("MICROHARNESS_VERSION", "1.0.4")
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 

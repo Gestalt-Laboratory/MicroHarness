@@ -9,13 +9,16 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import sys
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from micro_harness.version import APP_NAME, APP_VERSION, GITHUB_REPO
-
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from micro_harness.version import APP_NAME, APP_VERSION, GITHUB_REPO
 
 
 def build_runtime_bundle(version: str = APP_VERSION, output_dir: Path | None = None) -> Path:
