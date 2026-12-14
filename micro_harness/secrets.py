@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Iterable, Optional
@@ -39,6 +41,46 @@ def is_masked_or_empty(value: Optional[str]) -> bool:
     if "…" in clean and len(clean) <= 16:
         return True
     return False
+
+
+def ensure_private_dir(path: Path) -> Path:
+    """Create directory *path* and restrict permissions to owner-only (0o700) on POSIX."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+    return path
+
+
+def write_private_text(path: Path, text: str) -> None:
+    """Atomically write *text* to *path* created with owner-only permissions (0o600)."""
+    path = Path(path)
+    ensure_private_dir(path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_path, path)
+        if os.name != "nt":
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def redact_secrets_in_text(text: str, secrets: Iterable[str] = ()) -> str:
@@ -84,14 +126,8 @@ class SecretStore:
         return {}
 
     def _write_fallback(self, data: dict[str, str]) -> None:
-        self.fallback_file.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-        self.fallback_file.write_text(payload, encoding="utf-8")
-        if os.name != "nt":
-            try:
-                os.chmod(self.fallback_file, 0o600)
-            except OSError:
-                pass
+        write_private_text(self.fallback_file, payload)
 
     def _os_get(self, key: str) -> Optional[str]:
         if not self.use_os_keyring:
@@ -149,19 +185,22 @@ class SecretStore:
 
         if sys.platform == "darwin" and Path("/usr/bin/security").exists():
             try:
-                res = subprocess.run(
+                # Interactive `-i` reads the command from stdin so the secret never appears in argv (`ps`).
+                interactive_cmd = " ".join(
                     [
-                        "/usr/bin/security",
                         "add-generic-password",
                         "-U",
                         "-s",
-                        self.service_name,
+                        shlex.quote(self.service_name),
                         "-a",
-                        key,
+                        shlex.quote(key),
                         "-w",
-                        value,
-                    ],
-                    stdin=subprocess.DEVNULL,
+                        shlex.quote(value),
+                    ]
+                )
+                res = subprocess.run(
+                    ["/usr/bin/security", "-i"],
+                    input=interactive_cmd + "\n",
                     capture_output=True,
                     text=True,
                     timeout=5,

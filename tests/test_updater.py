@@ -147,6 +147,7 @@ async def test_custom_installer_runs_in_source_mode_after_sha256_verification(mo
         github_repo="cobraneeo/MicroHarness",
         data_dir=tmp_path / "data",
         is_frozen_fn=lambda: False,
+        release_public_key_b64="",
         prefs_filename="mh_prefs.json",
         asset_selector=select_runtime_bundle_asset,
         custom_installer=lambda p, ver: (installed.append((p, ver)) or (False, f"installed {ver}")),

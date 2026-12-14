@@ -165,16 +165,25 @@ def create_agent_router(
         pinfo = get_provider_info(provider_id)
         cfg = harness.get_config()
         ucfg = cfg.provider_configs.get(provider_id)
+        saved_base_url = (
+            (ucfg.base_url if ucfg else "")
+            or (pinfo.default_base_url if pinfo else "")
+        ).strip().rstrip("/")
         base_url = (
             (body.base_url if body and body.base_url is not None else None)
             or (ucfg.base_url if ucfg else "")
             or (pinfo.default_base_url if pinfo else "")
         )
+        same_url = (
+            body is None
+            or body.base_url is None
+            or body.base_url.strip().rstrip("/") == saved_base_url
+        )
         incoming_key = body.api_key if body else None
         api_key = (
             incoming_key
             if (incoming_key is not None and not is_masked_or_empty(incoming_key))
-            else (ucfg.api_key if ucfg else "")
+            else (ucfg.api_key if (ucfg and same_url) else "")
         )
         api_format = (
             (body.api_format if body and body.api_format is not None else None)
@@ -247,12 +256,12 @@ def create_agent_router(
 
     @router.get("/mcp")
     async def list_mcp_servers() -> list[dict[str, Any]]:
-        return [s.model_dump(mode="json") for s in harness.mcp.list_servers()]
+        return [s.model_dump(mode="json") for s in harness.mcp.list_servers_masked()]
 
     @router.put("/mcp")
     async def save_mcp_servers(servers: list[MCPServerConfig]) -> list[dict[str, Any]]:
-        saved = harness.mcp.save_servers(servers)
-        return [s.model_dump(mode="json") for s in saved]
+        harness.mcp.save_servers(servers)
+        return [s.model_dump(mode="json") for s in harness.mcp.list_servers_masked()]
 
     @router.post("/mcp/{name}/test")
     async def test_mcp_server(name: str) -> dict[str, Any]:

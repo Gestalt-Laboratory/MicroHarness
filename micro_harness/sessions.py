@@ -10,6 +10,8 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
+from micro_harness.secrets import ensure_private_dir, write_private_text
+
 
 class AgentSessionSummary(BaseModel):
     id: str
@@ -33,8 +35,7 @@ class SessionStore:
     """Stores each agent conversation in `<agent_dir>/sessions/<id>.jsonl`."""
 
     def __init__(self, agent_dir: Path) -> None:
-        self.sessions_dir = agent_dir / "sessions"
-        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self.sessions_dir = ensure_private_dir(agent_dir / "sessions")
         self._lock = threading.Lock()
 
     def _file_for(self, session_id: str) -> Path:
@@ -56,7 +57,7 @@ class SessionStore:
         lines = [json.dumps(header, ensure_ascii=False)]
         for msg in session.messages:
             lines.append(json.dumps({"type": "message", "message": msg}, ensure_ascii=False))
-        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        write_private_text(p, "\n".join(lines) + "\n")
 
     def _read_session_file(self, p: Path) -> Optional[AgentSession]:
         if not p.exists():

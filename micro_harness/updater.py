@@ -25,7 +25,7 @@ from pydantic import BaseModel
 
 # Base64-encoded 32-byte Ed25519 public key used to verify SHA256SUMS.sig when
 # release signing is enabled (can also be overridden via OMNILLM_UPDATE_PUBKEY).
-RELEASE_SIGNING_PUBLIC_KEY_B64 = ""
+RELEASE_SIGNING_PUBLIC_KEY_B64 = "/hpqx/+oVHv/ZkrZUniLszFu/PhMhfm+GXIUq/mb8A8="
 
 # Pure-Python RFC 8032 Ed25519 verification constants
 _ED_Q = (1 << 255) - 19
@@ -619,7 +619,8 @@ class UpdateManager:
                 target = safe_download_target(self.updates_dir, self._state.asset_name)
                 part = target.with_suffix(target.suffix + ".part")
 
-                async with httpx.AsyncClient(timeout=None, follow_redirects=True) as client:
+                dl_timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+                async with httpx.AsyncClient(timeout=dl_timeout, follow_redirects=True) as client:
                     async with client.stream(
                         "GET",
                         safe_url,
@@ -680,20 +681,59 @@ class UpdateManager:
                 self._state.error = "Modo código fuente sin repositorio Git: descarga la nueva versión desde GitHub."
                 return self.get_state()
 
+            raw_ver = (self._state.latest_version or "").strip()
+            tag = f"v{raw_ver.lstrip('v')}" if raw_ver else ""
+            if not tag or not re.match(r"^v\d+(?:\.\d+){1,3}(?:[-+][A-Za-z0-9.-]+)?$", tag):
+                self._state.status = "error"
+                self._state.error = f"Etiqueta de release no válida para actualizar desde Git: {raw_ver!r}"
+                return self.get_state()
+
+            require_signed_tag = bool(self.release_public_key_b64) and os.environ.get(
+                "OMNILLM_ALLOW_UNSIGNED_GIT_TAG", ""
+            ) != "1"
             self._state.status = "installing"
             self._state.error = ""
-            self._state.message = "Actualizando repositorio con git pull --ff-only..."
+            self._state.message = f"Descargando y verificando etiqueta {tag} desde GitHub..."
 
             def _pull() -> tuple[int, str]:
-                proc = subprocess.run(
-                    ["git", "pull", "--ff-only", "origin", "main"],
+                fetch = subprocess.run(
+                    ["git", "fetch", "--tags", "origin", "tag", tag],
                     cwd=str(self.project_root),
                     capture_output=True,
                     text=True,
                     timeout=60,
                 )
-                out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-                if proc.returncode == 0 and (self.project_root / ".gitmodules").exists():
+                out_parts = [fetch.stdout or "", fetch.stderr or ""]
+                if fetch.returncode != 0:
+                    return fetch.returncode, "\n".join(p for p in out_parts if p).strip()
+
+                if require_signed_tag:
+                    verify = subprocess.run(
+                        ["git", "verify-tag", tag],
+                        cwd=str(self.project_root),
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    out_parts.extend([verify.stdout or "", verify.stderr or ""])
+                    if verify.returncode != 0:
+                        return (
+                            verify.returncode,
+                            (
+                                f"La etiqueta {tag} no tiene una firma GPG/SSH verificable en el llavero local de Git. "
+                                + "\n".join(p for p in out_parts if p)
+                            ).strip(),
+                        )
+
+                merge = subprocess.run(
+                    ["git", "merge", "--ff-only", tag],
+                    cwd=str(self.project_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                out_parts.extend([merge.stdout or "", merge.stderr or ""])
+                if merge.returncode == 0 and (self.project_root / ".gitmodules").exists():
                     sub = subprocess.run(
                         ["git", "submodule", "update", "--init", "--recursive"],
                         cwd=str(self.project_root),
@@ -701,10 +741,10 @@ class UpdateManager:
                         text=True,
                         timeout=60,
                     )
+                    out_parts.extend([sub.stdout or "", sub.stderr or ""])
                     if sub.returncode != 0:
-                        sub_out = (sub.stdout or "") + ("\n" + sub.stderr if sub.stderr else "")
-                        return sub.returncode, (out + "\n" + sub_out).strip()
-                return proc.returncode, out.strip()
+                        return sub.returncode, "\n".join(p for p in out_parts if p).strip()
+                return merge.returncode, "\n".join(p for p in out_parts if p).strip()
 
             try:
                 rc, output = await asyncio.to_thread(_pull)

@@ -25,7 +25,14 @@ from micro_harness.permissions import (
 )
 from micro_harness.prompts import PromptStore, find_project_instruction_files
 from micro_harness.providers import ProviderUserConfig, get_provider_info
-from micro_harness.secrets import CLEAR_SECRET_SENTINEL, SecretStore, is_masked_or_empty, mask_secret
+from micro_harness.secrets import (
+    CLEAR_SECRET_SENTINEL,
+    SecretStore,
+    ensure_private_dir,
+    is_masked_or_empty,
+    mask_secret,
+    write_private_text,
+)
 from micro_harness.sessions import AgentSession, SessionStore
 from micro_harness.skills import SKILL_TOOL_SCHEMA, SkillStore, execute_skill_tool
 from micro_harness.tools import CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
@@ -92,23 +99,23 @@ class AgentHarness:
         default_workspace: Optional[Path] = None,
         on_progress: Optional[Callable[[float, Optional[float]], None]] = None,
         on_complete: Optional[Callable[[int, int, float, Optional[float]], None]] = None,
+        approval_timeout_s: float = 300.0,
     ) -> None:
-        self.agent_dir = agent_dir
-        self.agent_dir.mkdir(parents=True, exist_ok=True)
+        self.agent_dir = ensure_private_dir(agent_dir)
         self.config_file = self.agent_dir / "config.json"
         self.default_workspace = str(default_workspace or Path.cwd())
+        self._lock = threading.Lock()
+        self._secrets = SecretStore(service_name="micro_harness", fallback_file=self.agent_dir / ".secrets.json")
         self.prompts = PromptStore(self.agent_dir)
         self.skills = SkillStore(self.agent_dir)
-        self.mcp = MCPManager(self.agent_dir)
+        self.mcp = MCPManager(self.agent_dir, secrets=self._secrets)
         self.sessions = SessionStore(self.agent_dir)
         self.permissions = PermissionManager()
         self.browser = NativeBrowserManager(self.agent_dir)
-        self.uploads_dir = self.agent_dir / "uploads"
-        self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        self.uploads_dir = ensure_private_dir(self.agent_dir / "uploads")
         self._on_progress = on_progress
         self._on_complete = on_complete
-        self._lock = threading.Lock()
-        self._secrets = SecretStore(service_name="micro_harness", fallback_file=self.agent_dir / ".secrets.json")
+        self.approval_timeout_s = max(0.05, float(approval_timeout_s or 300.0))
         self._config = self._load_config()
         self._abort_events: dict[str, asyncio.Event] = {}
         self._pending_approvals: dict[str, asyncio.Future[str]] = {}
@@ -120,9 +127,9 @@ class AgentHarness:
         scrubbed.api_key_override = ""
         for ucfg in scrubbed.provider_configs.values():
             ucfg.api_key = ""
-        self.config_file.write_text(
+        write_private_text(
+            self.config_file,
             json.dumps(scrubbed.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
         )
 
     async def close(self) -> None:
@@ -174,25 +181,38 @@ class AgentHarness:
         next_cfg.max_steps = max(1, min(100, int(next_cfg.max_steps)))
         next_cfg.max_tokens = max(256, min(262144, int(next_cfg.max_tokens)))
         with self._lock:
+            prev_override_url = self._config.base_url_override.strip().rstrip("/")
+            next_override_url = next_cfg.base_url_override.strip().rstrip("/")
             if next_cfg.api_key_override == CLEAR_SECRET_SENTINEL:
                 self._secrets.delete_secret("provider:__override__")
                 next_cfg.api_key_override = ""
             elif is_masked_or_empty(next_cfg.api_key_override):
-                next_cfg.api_key_override = (
-                    self._config.api_key_override or self._secrets.get_secret("provider:__override__")
-                )
+                if next_override_url != prev_override_url:
+                    self._secrets.delete_secret("provider:__override__")
+                    next_cfg.api_key_override = ""
+                else:
+                    next_cfg.api_key_override = (
+                        self._config.api_key_override or self._secrets.get_secret("provider:__override__")
+                    )
             else:
                 next_cfg.api_key_override = next_cfg.api_key_override.strip()
                 self._secrets.set_secret("provider:__override__", next_cfg.api_key_override)
 
             for pid, ucfg in next_cfg.provider_configs.items():
                 key_name = f"provider:{pid}"
+                prev_ucfg = self._config.provider_configs.get(pid)
+                prev_url = (prev_ucfg.base_url if prev_ucfg else "").strip().rstrip("/")
+                next_url = (ucfg.base_url or "").strip().rstrip("/")
+                url_changed = bool(prev_ucfg is not None and next_url != prev_url)
                 if ucfg.api_key == CLEAR_SECRET_SENTINEL:
                     self._secrets.delete_secret(key_name)
                     ucfg.api_key = ""
                 elif is_masked_or_empty(ucfg.api_key):
-                    prev_ucfg = self._config.provider_configs.get(pid)
-                    ucfg.api_key = (prev_ucfg.api_key if prev_ucfg else "") or self._secrets.get_secret(key_name)
+                    if url_changed:
+                        self._secrets.delete_secret(key_name)
+                        ucfg.api_key = ""
+                    else:
+                        ucfg.api_key = (prev_ucfg.api_key if prev_ucfg else "") or self._secrets.get_secret(key_name)
                 else:
                     ucfg.api_key = ucfg.api_key.strip()
                     self._secrets.set_secret(key_name, ucfg.api_key)
@@ -308,6 +328,8 @@ class AgentHarness:
             mcp_schemas, _, mcp_errors = await self.mcp.discover_all_tools()
             schemas.extend(mcp_schemas)
             warnings.extend(mcp_errors)
+        else:
+            self.mcp.clear_tool_map()
         return schemas, warnings
 
     def get_workspace_trust(self, workspace: Optional[str] = None) -> dict[str, Any]:
@@ -354,11 +376,23 @@ class AgentHarness:
         return self.get_workspace_trust(ws_resolved)
 
     def is_tool_approved(self, session_id: str, tool_name: str) -> bool:
-        if tool_name == "read":
-            return True
-        if tool_name not in ("bash", "write", "edit"):
+        if tool_name in ("read", "list_dir", "glob", "grep"):
             return True
         cfg = self.get_config()
+        if tool_name.startswith("mcp__") or self.mcp.resolve_tool_target(tool_name) is not None:
+            if cfg.tool_approvals.get(tool_name) == "allow":
+                return True
+            target = self.mcp.resolve_tool_target(tool_name)
+            if target is not None:
+                srv_name, orig_tool = target
+                if (
+                    cfg.tool_approvals.get(f"mcp:{srv_name}/{orig_tool}") == "allow"
+                    or cfg.tool_approvals.get(f"mcp:{srv_name}") == "allow"
+                ):
+                    return True
+            return False
+        if tool_name not in ("bash", "write", "edit"):
+            return True
         if cfg.tool_approvals.get(tool_name, "ask") == "allow":
             return True
         with self._lock:
@@ -384,6 +418,10 @@ class AgentHarness:
             if tool_name in ("bash", "write", "edit"):
                 cfg = self.get_config()
                 cfg.tool_approvals[tool_name] = "allow"
+                self.save_config(cfg)
+            elif pending.risk == "mcp":
+                cfg = self.get_config()
+                cfg.tool_approvals[pending.scope_key] = "allow"
                 self.save_config(cfg)
             return self.permissions.resolve(approval_id, "allow_session", "")
         return self.permissions.resolve(approval_id, decision, "")
@@ -971,8 +1009,14 @@ class AgentHarness:
         last_tps = 0.0
         multimodal_supported = True
 
+        stream_timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+        offered_tools = {
+            str((t.get("function") or {}).get("name") or "")
+            for t in tools
+            if isinstance(t, dict)
+        }
         try:
-            async with httpx.AsyncClient(timeout=None) as client:
+            async with httpx.AsyncClient(timeout=stream_timeout) as client:
                 for step in range(1, cfg.max_steps + 1):
                     if abort_ev.is_set():
                         yield {"type": "error", "error": "Ejecución detenida por el usuario."}
@@ -1086,114 +1130,136 @@ class AgentHarness:
                         }
 
                         live_cfg = self.get_config()
-                        risk, scope_key, summary = classify_tool_action(fn_name, parsed_args)
-                        allowed = True
-                        deny_reason = ""
-                        needs_perm = self.permissions.needs_confirmation(
-                            live_cfg.permission_mode, session_id, risk, scope_key
-                        )
-                        if (
-                            needs_perm
-                            and live_cfg.permission_mode != "strict"
-                            and fn_name in ("bash", "write", "edit")
-                            and live_cfg.tool_approvals.get(fn_name) == "allow"
-                        ):
-                            needs_perm = False
-
-                        if needs_perm:
-                            if permission_callback is not None:
-                                req_payload = {
-                                    "request_id": f"cli_{tc_id or step}",
-                                    "session_id": session_id,
-                                    "tool_name": fn_name,
-                                    "arguments": parsed_args,
-                                    "risk": risk,
-                                    "scope_key": scope_key,
-                                    "summary": summary,
-                                }
-                                decision, deny_reason = await permission_callback(req_payload)
-                                if decision == "allow_session":
-                                    self.permissions.grant_session_allow(session_id, scope_key)
-                                allowed = decision in ("allow_once", "allow_session")
-                            else:
-                                req_info, fut = self.permissions.create_request(
-                                    session_id=session_id,
-                                    tool_name=fn_name,
-                                    arguments=parsed_args,
-                                    risk=risk,
-                                    scope_key=scope_key,
-                                    summary=summary,
-                                )
-                                yield {"type": "permission_request", **req_info}
-                                yield {
-                                    "type": "approval_required",
-                                    "approval_id": req_info["request_id"],
-                                    "session_id": session_id,
-                                    "tool": fn_name,
-                                    "arguments": parsed_args,
-                                    "risk": risk,
-                                    "summary": summary,
-                                }
-                                abort_task = asyncio.create_task(abort_ev.wait())
-                                _, pending_tasks = await asyncio.wait(
-                                    {fut, abort_task},
-                                    return_when=asyncio.FIRST_COMPLETED,
-                                )
-                                for pt in pending_tasks:
-                                    pt.cancel()
-                                if abort_ev.is_set() and not fut.done():
-                                    self.permissions.cancel_session(session_id)
-                                    decision, deny_reason = "deny", "Ejecución detenida por el usuario."
-                                else:
-                                    decision, deny_reason = fut.result()
-                                yield {
-                                    "type": "permission_resolved",
-                                    "request_id": req_info["request_id"],
-                                    "decision": decision,
-                                    "reason": deny_reason,
-                                    "scope_key": scope_key,
-                                }
-                                allowed = decision in ("allow_once", "allow_session")
-
-                        tool_images: list[dict[str, str]] = []
-                        screenshot_url = ""
-
-                        if not allowed:
+                        if fn_name not in offered_tools:
+                            tool_images = []
+                            screenshot_url = ""
                             ok = False
-                            output = f"Acción denegada por el usuario{f': {deny_reason}' if deny_reason else '.'}"
-                        elif fn_name in CORE_TOOL_NAMES:
-                            ok, output = await execute_core_tool(
-                                ws_path,
-                                fn_name,
-                                parsed_args,
-                                allowed_paths=live_cfg.allowed_paths,
-                            )
-                        elif fn_name == "skill":
-                            ok, output = await execute_skill_tool(self.skills, ws_path, parsed_args)
-                            if ok and str(parsed_args.get("action") or "").lower() in ("create", "update", "delete"):
-                                system_prompt = self.prompts.render_system_prompt(
-                                    workspace=str(ws_path),
-                                    tools_summary=describe_tools(tools),
-                                    extra_note=live_cfg.extra_system_note,
-                                    skills_catalog=self.skills.render_catalog(ws_path) if live_cfg.enable_skills else "",
-                                    include_project_instructions=bool(trust_info["trusted"]),
-                                )
-                        elif fn_name == "browser":
-                            bres = await self.browser.execute_action(
-                                parsed_args,
-                                headless_default=live_cfg.browser_headless,
-                                custom_binary=live_cfg.browser_executable,
-                            )
-                            ok, output = bres.ok, bres.output
-                            screenshot_url = bres.screenshot_url
-                            if bres.state:
-                                yield {"type": "browser_update", "state": bres.state}
-                            if bres.attach_image and bres.screenshot_path:
-                                tool_images = [
-                                    {"path": bres.screenshot_path, "url": bres.screenshot_url, "mime": "image/png"}
-                                ]
+                            output = f"Herramienta no disponible en este turno: {fn_name}"
                         else:
-                            ok, output = await self.mcp.call_tool(fn_name, parsed_args)
+                            mcp_target = self.mcp.resolve_tool_target(fn_name)
+                            risk, scope_key, summary = classify_tool_action(fn_name, parsed_args, mcp_target=mcp_target)
+                            allowed = True
+                            deny_reason = ""
+                            needs_perm = self.permissions.needs_confirmation(
+                                live_cfg.permission_mode, session_id, risk, scope_key
+                            )
+                            if needs_perm and live_cfg.permission_mode != "strict":
+                                if fn_name in ("bash", "write", "edit") and live_cfg.tool_approvals.get(fn_name) == "allow":
+                                    needs_perm = False
+                                elif risk == "mcp":
+                                    server_scope = f"mcp:{mcp_target[0]}" if mcp_target is not None else ""
+                                    session_allows = self.permissions.get_session_allows(session_id)
+                                    if (
+                                        live_cfg.tool_approvals.get(fn_name) == "allow"
+                                        or live_cfg.tool_approvals.get(scope_key) == "allow"
+                                        or (server_scope and live_cfg.tool_approvals.get(server_scope) == "allow")
+                                        or (server_scope and server_scope in session_allows)
+                                    ):
+                                        needs_perm = False
+
+                            if needs_perm:
+                                if permission_callback is not None:
+                                    req_payload = {
+                                        "request_id": f"cli_{tc_id or step}",
+                                        "session_id": session_id,
+                                        "tool_name": fn_name,
+                                        "arguments": parsed_args,
+                                        "risk": risk,
+                                        "scope_key": scope_key,
+                                        "summary": summary,
+                                    }
+                                    decision, deny_reason = await permission_callback(req_payload)
+                                    if decision == "allow_session":
+                                        self.permissions.grant_session_allow(session_id, scope_key)
+                                    allowed = decision in ("allow_once", "allow_session")
+                                else:
+                                    req_info, fut = self.permissions.create_request(
+                                        session_id=session_id,
+                                        tool_name=fn_name,
+                                        arguments=parsed_args,
+                                        risk=risk,
+                                        scope_key=scope_key,
+                                        summary=summary,
+                                    )
+                                    yield {"type": "permission_request", **req_info}
+                                    yield {
+                                        "type": "approval_required",
+                                        "approval_id": req_info["request_id"],
+                                        "session_id": session_id,
+                                        "tool": fn_name,
+                                        "arguments": parsed_args,
+                                        "risk": risk,
+                                        "summary": summary,
+                                    }
+                                    abort_task = asyncio.create_task(abort_ev.wait())
+                                    done_tasks, pending_tasks = await asyncio.wait(
+                                        {fut, abort_task},
+                                        timeout=self.approval_timeout_s,
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+                                    timed_out = not done_tasks
+                                    for pt in pending_tasks:
+                                        pt.cancel()
+                                    if timed_out:
+                                        self.permissions.resolve(
+                                            req_info["request_id"],
+                                            "deny",
+                                            "Tiempo de espera de aprobación agotado.",
+                                        )
+                                        decision, deny_reason = "deny", "Tiempo de espera de aprobación agotado."
+                                    elif abort_ev.is_set() and fut not in done_tasks:
+                                        self.permissions.cancel_session(session_id)
+                                        decision, deny_reason = "deny", "Ejecución detenida por el usuario."
+                                    else:
+                                        decision, deny_reason = fut.result()
+                                    yield {
+                                        "type": "permission_resolved",
+                                        "request_id": req_info["request_id"],
+                                        "decision": decision,
+                                        "reason": deny_reason,
+                                        "scope_key": scope_key,
+                                    }
+                                    allowed = decision in ("allow_once", "allow_session")
+
+                            tool_images = []
+                            screenshot_url = ""
+
+                            if not allowed:
+                                ok = False
+                                output = f"Acción denegada por el usuario{f': {deny_reason}' if deny_reason else '.'}"
+                            elif fn_name in CORE_TOOL_NAMES:
+                                ok, output = await execute_core_tool(
+                                    ws_path,
+                                    fn_name,
+                                    parsed_args,
+                                    allowed_paths=live_cfg.allowed_paths,
+                                )
+                            elif fn_name == "skill":
+                                ok, output = await execute_skill_tool(self.skills, ws_path, parsed_args)
+                                if ok and str(parsed_args.get("action") or "").lower() in ("create", "update", "delete"):
+                                    system_prompt = self.prompts.render_system_prompt(
+                                        workspace=str(ws_path),
+                                        tools_summary=describe_tools(tools),
+                                        extra_note=live_cfg.extra_system_note,
+                                        skills_catalog=self.skills.render_catalog(ws_path) if live_cfg.enable_skills else "",
+                                        include_project_instructions=bool(trust_info["trusted"]),
+                                    )
+                            elif fn_name == "browser":
+                                bres = await self.browser.execute_action(
+                                    parsed_args,
+                                    headless_default=live_cfg.browser_headless,
+                                    custom_binary=live_cfg.browser_executable,
+                                )
+                                ok, output = bres.ok, bres.output
+                                screenshot_url = bres.screenshot_url
+                                if bres.state:
+                                    yield {"type": "browser_update", "state": bres.state}
+                                if bres.attach_image and bres.screenshot_path:
+                                    tool_images = [
+                                        {"path": bres.screenshot_path, "url": bres.screenshot_url, "mime": "image/png"}
+                                    ]
+                            else:
+                                ok, output = await self.mcp.call_tool(fn_name, parsed_args)
 
                         tr_event: dict[str, Any] = {
                             "type": "tool_result",

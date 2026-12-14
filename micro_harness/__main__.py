@@ -87,7 +87,14 @@ def build_standalone_app(
     app = FastAPI(title="MicroHarness Standalone", version=MH_APP_VERSION, lifespan=lifespan)
     # No CORS: the UI is served from the same origin (in development, through Vite's proxy).
     # Extra hosts to open it from another machine: MICROHARNESS_ALLOWED_HOSTS=my-pc.local,192.168.1.20
-    app.add_middleware(LocalOnlyMiddleware, extra_hosts=list(allowed_hosts), env_var="MICROHARNESS_ALLOWED_HOSTS")
+    app.add_middleware(
+        LocalOnlyMiddleware,
+        extra_hosts=list(allowed_hosts),
+        env_var="MICROHARNESS_ALLOWED_HOSTS",
+        origins_env_var="MICROHARNESS_ALLOWED_ORIGINS",
+        auth_token_env_var="MICROHARNESS_LAN_TOKEN",
+        lan_restricted_prefixes=("/api/agent/mcp", "/api/fs/browse"),
+    )
 
     @app.get("/api/app/mode")
     async def app_mode() -> dict[str, str]:

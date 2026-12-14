@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -14,6 +16,8 @@ import webbrowser
 from pathlib import Path
 
 import uvicorn
+
+from micro_harness.local_only import build_allowed_origins, is_loopback_host
 
 ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
@@ -55,11 +59,13 @@ def find_free_port(host: str, preferred: int, strict: bool = False, max_tries: i
     return preferred
 
 
-def wait_for_server(url: str, timeout: float = 20.0) -> bool:
+def wait_for_server(url: str, timeout: float = 20.0, auth_token: str = "") -> bool:
     deadline = time.monotonic() + timeout
+    headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=1.5) as resp:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -154,6 +160,29 @@ def main() -> None:
         asyncio.run(run_interactive_cli(agent_dir, workspace, args.base_url, args.model, args.api_key))
         return
 
+    probe_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
+    port = find_free_port(probe_host, args.port, strict=args.strict_port)
+    url = f"http://{probe_host}:{port}/"
+    health_url = f"http://{probe_host}:{port}/api/app/mode"
+
+    extra_origins = [o for o in os.environ.get("MICROHARNESS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+    origin_hosts = [*os.environ.get("MICROHARNESS_ALLOWED_HOSTS", "").split(","), args.host, probe_host, "127.0.0.1", "localhost", "::1"]
+    os.environ["MICROHARNESS_ALLOWED_ORIGINS"] = ",".join(
+        dict.fromkeys([*extra_origins, *build_allowed_origins(origin_hosts, port)])
+    )
+
+    lan_token = os.environ.get("MICROHARNESS_LAN_TOKEN", "").strip()
+    if not is_loopback_host(args.host):
+        if not lan_token:
+            lan_token = secrets.token_urlsafe(32)
+            os.environ["MICROHARNESS_LAN_TOKEN"] = lan_token
+        print(
+            f"[AVISO DE SEGURIDAD] MicroHarness escuchando fuera de loopback ({args.host}:{port}). "
+            f"Abre con token: http://{probe_host}:{port}/?token={lan_token}",
+            flush=True,
+        )
+        url = f"http://{probe_host}:{port}/?token={lan_token}"
+
     app = build_standalone_app(
         agent_dir=agent_dir,
         workspace=workspace,
@@ -162,10 +191,6 @@ def main() -> None:
         api_key=args.api_key,
         allowed_hosts=[args.host],
     )
-
-    port = find_free_port(args.host, args.port, strict=args.strict_port)
-    url = f"http://{args.host}:{port}/"
-    health_url = f"http://{args.host}:{port}/api/app/mode"
 
     frozen = is_frozen()
     uv_kwargs: dict = {
@@ -201,7 +226,7 @@ def main() -> None:
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()
 
-    if not wait_for_server(health_url, timeout=20.0):
+    if not wait_for_server(health_url, timeout=20.0, auth_token=lan_token):
         server.should_exit = True
         raise SystemExit("MicroHarness failed to start in time.")
 

@@ -24,7 +24,11 @@ def _short_arg(val: Any, max_len: int = 80) -> str:
     return txt if len(txt) <= max_len else txt[: max_len - 3] + "..."
 
 
-def classify_tool_action(tool_name: str, arguments: dict[str, Any]) -> tuple[RiskLevel, str, str]:
+def classify_tool_action(
+    tool_name: str,
+    arguments: dict[str, Any],
+    mcp_target: Optional[tuple[str, str]] = None,
+) -> tuple[RiskLevel, str, str]:
     """Classify a tool call into `(risk_level, session_scope_key, human_summary)`."""
     args = arguments or {}
 
@@ -65,7 +69,13 @@ def classify_tool_action(tool_name: str, arguments: dict[str, Any]) -> tuple[Ris
             f"Navegador: {action}" + (f" ({detail})" if detail else ""),
         )
 
-    return "mcp", f"mcp:{tool_name}", f"Ejecutar herramienta MCP `{tool_name}`"
+    args_preview = _short_arg(args, 100) if args else ""
+    if mcp_target is not None:
+        srv_name, orig_tool = mcp_target
+        detail = f"({args_preview})" if args_preview else "()"
+        return "mcp", f"mcp:{srv_name}/{orig_tool}", f"Ejecutar herramienta MCP `{srv_name}.{orig_tool}` {detail}".strip()
+    detail = f" con {args_preview}" if args_preview else ""
+    return "mcp", f"mcp:{tool_name}", f"Ejecutar herramienta MCP `{tool_name}`{detail}"
 
 
 @dataclass
