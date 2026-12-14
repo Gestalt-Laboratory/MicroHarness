@@ -2,14 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import stat
 import threading
 from pathlib import Path
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from micro_harness.secrets import ensure_private_dir, write_private_text
+
 SkillScope = Literal["global", "workspace"]
+
+MAX_SKILL_FILE_BYTES = 64 * 1024
+MAX_SKILL_DESCRIPTION_CHARS = 300
+MAX_SKILLS_LISTED = 100
 
 
 class SkillEntry(BaseModel):
@@ -112,7 +120,7 @@ def format_skill_markdown(
     tags: Optional[list[str]] = None,
 ) -> str:
     clean_tags = [re.sub(r"[\r\n,\[\]]+", "", str(t).strip()) for t in (tags or []) if str(t).strip()]
-    clean_desc = (description or "").replace("\r", " ").replace("\n", " ").strip()
+    clean_desc = (description or "").replace("\r", " ").replace("\n", " ").strip()[:MAX_SKILL_DESCRIPTION_CHARS]
     lines = [
         "---",
         f"name: {name}",
@@ -131,37 +139,132 @@ class SkillStore:
     """Stores transparent Markdown skills on disk under global & workspace roots."""
 
     def __init__(self, agent_dir: Path) -> None:
-        self.global_dir = agent_dir / "skills"
-        self.global_dir.mkdir(parents=True, exist_ok=True)
+        self.global_dir = ensure_private_dir(agent_dir / "skills")
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _has_symlink_relative(target: Path, base: Path) -> bool:
+        """Return True if *target* or any intermediate component below *base* is a symlink."""
+        try:
+            rel = target.relative_to(base)
+        except ValueError:
+            try:
+                rel = target.relative_to(base.resolve())
+                base = base.resolve()
+            except ValueError:
+                return True
+        cur = base
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+        return False
+
+    def _safe_ws_skills_root(self, workspace: Path) -> Optional[Path]:
+        ws_exp = workspace.expanduser()
+        try:
+            ws_res = ws_exp.resolve()
+        except OSError:
+            return None
+        dot_dir = ws_exp / ".microharness"
+        skills_dir = dot_dir / "skills"
+        if dot_dir.is_symlink() or skills_dir.is_symlink():
+            return None
+        try:
+            if skills_dir.exists():
+                if not skills_dir.resolve().is_relative_to(ws_res):
+                    return None
+            elif dot_dir.exists() and not dot_dir.resolve().is_relative_to(ws_res):
+                return None
+        except OSError:
+            return None
+        return skills_dir
 
     def _root_for_scope(self, scope: SkillScope, workspace: Optional[Path]) -> Path:
         if scope == "workspace":
             if workspace is None:
                 raise ValueError("Se requiere `workspace` para skills de ámbito proyecto.")
-            return workspace.expanduser().resolve() / ".microharness" / "skills"
+            ws_exp = workspace.expanduser()
+            ws_res = ws_exp.resolve()
+            dot_dir = ws_exp / ".microharness"
+            skills_dir = dot_dir / "skills"
+            if dot_dir.is_symlink() or skills_dir.is_symlink():
+                raise ValueError("La ruta `.microharness/skills` contiene un enlace simbólico no permitido.")
+            if (dot_dir.exists() and not dot_dir.resolve().is_relative_to(ws_res)) or (
+                skills_dir.exists() and not skills_dir.resolve().is_relative_to(ws_res)
+            ):
+                raise ValueError("La ruta `.microharness/skills` escapa del workspace.")
+            return skills_dir.resolve()
+        if self.global_dir.is_symlink():
+            raise ValueError("Directorio global de skills es un symlink no permitido.")
         return self.global_dir.resolve()
 
     def _skill_file(self, root: Path, slug: str) -> Path:
         root_resolved = root.resolve()
-        candidate = (root_resolved / slug / "SKILL.md").resolve()
+        sub = root_resolved / slug
+        sf_raw = sub / "SKILL.md"
+        if root.is_symlink() or sub.is_symlink() or sf_raw.is_symlink():
+            raise ValueError("La skill apunta a un enlace simbólico no permitido.")
+        candidate = sf_raw.resolve()
         if not candidate.is_relative_to(root_resolved):
             raise ValueError("Ruta de skill fuera del directorio permitido.")
         return candidate
 
-    @staticmethod
-    def _read_entry(skill_file: Path, scope: SkillScope) -> Optional[SkillEntry]:
-        if not skill_file.exists() or not skill_file.is_file():
+    @classmethod
+    def _read_safe_text(cls, skill_file: Path, allowed_root: Path) -> Optional[str]:
+        if cls._has_symlink_relative(skill_file, allowed_root):
             return None
         try:
-            raw = skill_file.read_text(encoding="utf-8", errors="replace")
+            root_res = allowed_root.resolve()
+            resolved = skill_file.resolve()
+            if not resolved.is_relative_to(root_res):
+                return None
+            if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+                fd = os.open(skill_file, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or st.st_size > MAX_SKILL_FILE_BYTES:
+                        return None
+                    raw_bytes = os.read(fd, MAX_SKILL_FILE_BYTES + 1)
+                finally:
+                    os.close(fd)
+                if len(raw_bytes) > MAX_SKILL_FILE_BYTES:
+                    return None
+                return raw_bytes.decode("utf-8", errors="replace")
+            st = skill_file.lstat()
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or not stat.S_ISREG(st.st_mode)
+                or st.st_nlink > 1
+                or st.st_size > MAX_SKILL_FILE_BYTES
+            ):
+                return None
+            raw_bytes = skill_file.read_bytes()
+            if len(raw_bytes) > MAX_SKILL_FILE_BYTES:
+                return None
+            return raw_bytes.decode("utf-8", errors="replace")
         except OSError:
+            return None
+
+    @classmethod
+    def _read_entry(
+        cls,
+        skill_file: Path,
+        scope: SkillScope,
+        allowed_root: Optional[Path] = None,
+    ) -> Optional[SkillEntry]:
+        root_check = allowed_root or skill_file.parent.parent
+        raw = cls._read_safe_text(skill_file, root_check)
+        if raw is None:
             return None
         slug = skill_file.parent.name
         meta, body = parse_skill_markdown(raw, fallback_name=slug)
+        desc = str(meta.get("description") or "").replace("\r", " ").replace("\n", " ").strip()
+        if len(desc) > MAX_SKILL_DESCRIPTION_CHARS:
+            desc = desc[:MAX_SKILL_DESCRIPTION_CHARS]
         return SkillEntry(
             name=slug,
-            description=str(meta.get("description") or ""),
+            description=desc,
             content=body,
             raw_markdown=raw,
             enabled=bool(meta.get("enabled", True)),
@@ -170,41 +273,57 @@ class SkillStore:
             file_path=str(skill_file),
         )
 
-    def list_skills(self, workspace: Optional[Path] = None) -> list[SkillEntry]:
+    def list_skills(
+        self,
+        workspace: Optional[Path] = None,
+        *,
+        include_workspace: bool = True,
+    ) -> list[SkillEntry]:
         with self._lock:
             out: list[SkillEntry] = []
-            roots: list[tuple[SkillScope, Path]] = [("global", self.global_dir)]
-            if workspace is not None:
-                ws_root = workspace.expanduser() / ".microharness" / "skills"
-                if ws_root.exists():
+            roots: list[tuple[SkillScope, Path]] = []
+            if not self.global_dir.is_symlink():
+                roots.append(("global", self.global_dir))
+            if include_workspace and workspace is not None:
+                ws_root = self._safe_ws_skills_root(workspace)
+                if ws_root is not None and ws_root.exists():
                     roots.append(("workspace", ws_root))
 
             for scope, root in roots:
-                if not root.exists():
+                if not root.exists() or root.is_symlink():
                     continue
                 for sub in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-                    if not sub.is_dir():
+                    if len(out) >= MAX_SKILLS_LISTED:
+                        return out
+                    if sub.is_symlink() or not sub.is_dir():
                         continue
-                    entry = self._read_entry(sub / "SKILL.md", scope)
+                    entry = self._read_entry(sub / "SKILL.md", scope, allowed_root=root)
                     if entry is not None:
                         out.append(entry)
-            return out
+            return out[:MAX_SKILLS_LISTED]
 
     def get_skill(
         self,
         name: str,
         workspace: Optional[Path] = None,
         scope: Optional[SkillScope] = None,
+        *,
+        include_workspace: bool = True,
     ) -> Optional[SkillEntry]:
         slug = sanitize_skill_slug(name)
-        scopes: list[SkillScope] = [scope] if scope else ["workspace", "global"]
+        if scope == "workspace" and not include_workspace:
+            return None
+        scopes: list[SkillScope] = [scope] if scope else (["global", "workspace"] if include_workspace else ["global"])
         with self._lock:
             for sc in scopes:
                 if sc == "workspace" and workspace is None:
                     continue
-                root = self._root_for_scope(sc, workspace)
-                sf = self._skill_file(root, slug)
-                entry = self._read_entry(sf, sc)
+                try:
+                    root = self._root_for_scope(sc, workspace)
+                    sf = self._skill_file(root, slug)
+                except ValueError:
+                    continue
+                entry = self._read_entry(sf, sc, allowed_root=root)
                 if entry is not None:
                     return entry
         return None
@@ -223,7 +342,6 @@ class SkillStore:
         root = self._root_for_scope(scope, workspace)
         with self._lock:
             sf = self._skill_file(root, slug)
-            sf.parent.mkdir(parents=True, exist_ok=True)
             raw = format_skill_markdown(
                 name=slug,
                 description=description,
@@ -231,8 +349,15 @@ class SkillStore:
                 enabled=enabled,
                 tags=tags,
             )
-            sf.write_text(raw, encoding="utf-8")
-            entry = self._read_entry(sf, scope)
+            if len(raw.encode("utf-8")) > MAX_SKILL_FILE_BYTES:
+                raise ValueError(
+                    f"El archivo de la skill supera el límite máximo de {MAX_SKILL_FILE_BYTES} bytes."
+                )
+            ensure_private_dir(sf.parent)
+            if sf.is_symlink():
+                raise ValueError("Destino de skill es un enlace simbólico no permitido.")
+            write_private_text(sf, raw)
+            entry = self._read_entry(sf, scope, allowed_root=root)
             assert entry is not None
             return entry
 
@@ -256,26 +381,46 @@ class SkillStore:
                 pass
             return True
 
-    def render_catalog(self, workspace: Optional[Path] = None) -> str:
-        skills = [s for s in self.list_skills(workspace) if s.enabled]
+    def render_catalog(
+        self,
+        workspace: Optional[Path] = None,
+        *,
+        include_workspace: bool = True,
+    ) -> str:
+        raw_skills = [s for s in self.list_skills(workspace, include_workspace=include_workspace) if s.enabled]
+        seen_names: set[str] = set()
+        skills: list[SkillEntry] = []
+        for s in raw_skills:
+            if s.name in seen_names:
+                continue
+            seen_names.add(s.name)
+            skills.append(s)
+
         lines = ["Skills disponibles (`skill` tool):"]
         if not skills:
-            lines.append("- (ninguna creada aún; puedes crear una con `skill(action='create', ...)` si descubres un flujo reutilizable)")
+            lines.append("- (ninguna creada aún; puedes crear una con `skill(action='create', scope='workspace', ...)` si descubres un flujo reutilizable)")
         else:
             for s in skills:
-                desc = s.description or "(sin descripción)"
+                desc = (s.description or "(sin descripción)")[:MAX_SKILL_DESCRIPTION_CHARS]
                 lines.append(f"- `{s.name}` [{s.scope}]: {desc} (`{s.file_path}`)")
             lines.append("Usa `skill(action='read', name='<slug>')` cuando una skill aplique a la tarea actual.")
         return "\n".join(lines)
 
 
-def _execute_skill_sync(store: SkillStore, workspace: Path, arguments: dict[str, Any]) -> tuple[bool, str]:
+def _execute_skill_sync(
+    store: SkillStore,
+    workspace: Path,
+    arguments: dict[str, Any],
+    *,
+    include_workspace: bool = True,
+    agent_created: bool = True,
+) -> tuple[bool, str]:
     action = str(arguments.get("action") or "list").strip().lower()
     scope_raw = str(arguments.get("scope") or "").strip().lower()
     scope: Optional[SkillScope] = "workspace" if scope_raw == "workspace" else ("global" if scope_raw == "global" else None)
 
     if action == "list":
-        items = store.list_skills(workspace)
+        items = store.list_skills(workspace, include_workspace=include_workspace)
         if not items:
             return True, "No hay skills guardadas todavía (ni globales ni en este workspace)."
         lines = []
@@ -290,14 +435,14 @@ def _execute_skill_sync(store: SkillStore, workspace: Path, arguments: dict[str,
         return False, "Se requiere el parámetro `name` para esta acción."
 
     if action == "read":
-        entry = store.get_skill(name, workspace=workspace, scope=scope)
+        entry = store.get_skill(name, workspace=workspace, scope=scope, include_workspace=include_workspace)
         if entry is None:
             return False, f"Skill no encontrada: `{name}`"
         return True, f"# Skill: {entry.name} ({entry.scope})\nArchivo: {entry.file_path}\n\n{entry.content}"
 
     if action in ("create", "update"):
-        target_scope: SkillScope = scope or "global"
-        existing = store.get_skill(name, workspace=workspace, scope=scope)
+        target_scope: SkillScope = scope or "workspace"
+        existing = store.get_skill(name, workspace=workspace, scope=scope, include_workspace=include_workspace)
         if action == "update" and existing is None:
             return False, f"No existe la skill `{name}` para actualizar."
         if action == "update" and scope is None and existing is not None:
@@ -315,11 +460,16 @@ def _execute_skill_sync(store: SkillStore, workspace: Path, arguments: dict[str,
         )
         if not content.strip():
             return False, "El campo `content` no puede estar vacío."
-        enabled = (
-            bool(arguments["enabled"])
-            if arguments.get("enabled") is not None
-            else (existing.enabled if existing else True)
-        )
+
+        if action == "create":
+            enabled = False if agent_created else (bool(arguments["enabled"]) if arguments.get("enabled") is not None else False)
+        else:
+            enabled = (
+                (existing.enabled if existing else False)
+                if agent_created
+                else (bool(arguments["enabled"]) if arguments.get("enabled") is not None else (existing.enabled if existing else True))
+            )
+
         raw_tags = arguments.get("tags")
         tags = (
             [str(t).strip() for t in raw_tags if str(t).strip()]
@@ -335,12 +485,13 @@ def _execute_skill_sync(store: SkillStore, workspace: Path, arguments: dict[str,
             scope=target_scope,
             workspace=workspace,
         )
-        return True, f"Skill `{saved.name}` guardada ({saved.scope}) en {saved.file_path}"
+        status_note = " (desactivada hasta activación manual del usuario)" if not saved.enabled else ""
+        return True, f"Skill `{saved.name}` guardada ({saved.scope}){status_note} en {saved.file_path}"
 
     if action == "delete":
-        target_scope = scope or "global"
+        target_scope = scope or "workspace"
         if scope is None:
-            existing = store.get_skill(name, workspace=workspace)
+            existing = store.get_skill(name, workspace=workspace, include_workspace=include_workspace)
             if existing is not None:
                 target_scope = existing.scope
         deleted = store.delete_skill(name, scope=target_scope, workspace=workspace)
@@ -351,8 +502,22 @@ def _execute_skill_sync(store: SkillStore, workspace: Path, arguments: dict[str,
     return False, f"Acción de skill desconocida: `{action}`"
 
 
-async def execute_skill_tool(store: SkillStore, workspace: Path, arguments: dict[str, Any]) -> tuple[bool, str]:
+async def execute_skill_tool(
+    store: SkillStore,
+    workspace: Path,
+    arguments: dict[str, Any],
+    *,
+    include_workspace: bool = True,
+    agent_created: bool = True,
+) -> tuple[bool, str]:
     try:
-        return await asyncio.to_thread(_execute_skill_sync, store, workspace, arguments)
+        return await asyncio.to_thread(
+            _execute_skill_sync,
+            store,
+            workspace,
+            arguments,
+            include_workspace=include_workspace,
+            agent_created=agent_created,
+        )
     except Exception as exc:
         return False, f"Error en `skill`: {exc}"

@@ -8,9 +8,13 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
+from micro_harness.browser import extract_url_origin
+
 PermissionMode = Literal["strict", "balanced", "allow_all"]
 RiskLevel = Literal["read", "write", "execute", "browser_read", "browser_interact", "mcp"]
 PermissionDecision = Literal["allow_once", "allow_session", "deny"]
+
+NEVER_SESSION_ALLOW_SCOPES: frozenset[str] = frozenset({"skill:write:global"})
 
 PERMISSION_MODE_LABELS: dict[PermissionMode, str] = {
     "strict": "Estricto (pedir permiso por acción)",
@@ -28,6 +32,9 @@ def classify_tool_action(
     tool_name: str,
     arguments: dict[str, Any],
     mcp_target: Optional[tuple[str, str]] = None,
+    *,
+    browser_current_origin: str = "",
+    skill_scope_hint: str = "",
 ) -> tuple[RiskLevel, str, str]:
     """Classify a tool call into `(risk_level, session_scope_key, human_summary)`."""
     args = arguments or {}
@@ -51,21 +58,34 @@ def classify_tool_action(
         if action in ("list", "read"):
             label = "Listar skills" if action == "list" else f"Leer skill `{name}`"
             return "read", "skill:read", label
-        return "write", "skill:write", f"Skill `{action}` {f'`{name}`' if name else ''}".strip()
+        raw_scope = str(args.get("scope") or "").strip().lower()
+        eff_scope = raw_scope if raw_scope in ("global", "workspace") else (skill_scope_hint or "workspace")
+        if eff_scope == "global":
+            preview = _short_arg(args.get("description") or args.get("content") or "", 100)
+            detail = f" — {preview}" if preview else ""
+            return (
+                "write",
+                "skill:write:global",
+                f"[ÁMBITO GLOBAL] Skill `{action}` `{name}` (afecta a todas las sesiones){detail}".strip(),
+            )
+        return "write", "skill:write:workspace", f"[workspace] Skill `{action}` {f'`{name}`' if name else ''}".strip()
 
     if tool_name == "browser":
         action = str(args.get("action") or "snapshot").strip().lower()
+        target_origin = extract_url_origin(str(args.get("url") or "")) or browser_current_origin
         if action in ("snapshot", "screenshot", "get_text"):
             return "browser_read", "browser:read", f"Navegador: lectura ({action})"
         if action == "tabs" and str(args.get("subaction") or "list").strip().lower() == "list":
             return "browser_read", "browser:read", "Navegador: listar pestañas"
         if action == "eval":
             snippet = _short_arg(args.get("script") or "", 80)
-            return "execute", "browser:eval", f"Navegador: ejecutar JS (`{snippet}`)"
+            scope_key = f"browser:eval:{target_origin}" if target_origin else "browser:eval"
+            return "execute", scope_key, f"Navegador: ejecutar JS (`{snippet}`)"
         detail = _short_arg(args.get("url") or args.get("selector") or args.get("text") or args.get("ref") or "")
+        scope_key = f"browser:interact:{target_origin}" if target_origin else "browser:interact"
         return (
             "browser_interact",
-            "browser:interact",
+            scope_key,
             f"Navegador: {action}" + (f" ({detail})" if detail else ""),
         )
 
@@ -121,6 +141,8 @@ class PermissionManager:
     ) -> bool:
         if mode == "allow_all":
             return False
+        if scope_key in NEVER_SESSION_ALLOW_SCOPES:
+            return True
         with self._lock:
             if scope_key in self._session_allows.get(session_id, set()):
                 return False
@@ -130,6 +152,8 @@ class PermissionManager:
         return risk not in ("read", "browser_read")
 
     def grant_session_allow(self, session_id: str, scope_key: str) -> None:
+        if scope_key in NEVER_SESSION_ALLOW_SCOPES:
+            return
         with self._lock:
             self._session_allows.setdefault(session_id, set()).add(scope_key)
 

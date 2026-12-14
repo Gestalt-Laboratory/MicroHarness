@@ -75,7 +75,8 @@ class AgentConfig(BaseModel):
     enable_browser: bool = True
     permission_mode: PermissionMode = "balanced"
     browser_headless: bool = True
-    browser_send_images_to_llm: bool = True
+    browser_send_images_to_llm: bool = False
+    browser_allow_private_network: bool = False
     browser_executable: str = ""
     active_provider: str = "omnillm"
     provider_configs: dict[str, ProviderUserConfig] = Field(default_factory=dict)
@@ -336,10 +337,18 @@ class AgentHarness:
         cfg = self.get_config()
         raw_ws = (workspace or cfg.workspace_dir or self.default_workspace).strip()
         try:
-            ws_resolved = str(Path(raw_ws).expanduser().resolve())
+            ws_resolved_path = Path(raw_ws).expanduser().resolve()
+            ws_resolved = str(ws_resolved_path)
         except OSError:
+            ws_resolved_path = Path(raw_ws).expanduser()
             ws_resolved = raw_ws
-        instr_files = [p.name for p in find_project_instruction_files(Path(ws_resolved))] if Path(ws_resolved).exists() else []
+        instr_files: list[str] = []
+        if ws_resolved_path.exists():
+            for p in find_project_instruction_files(ws_resolved_path):
+                try:
+                    instr_files.append(p.resolve().relative_to(ws_resolved_path).as_posix())
+                except Exception:
+                    instr_files.append(p.name)
         trusted_norm = {
             str(Path(t).expanduser().resolve())
             for t in cfg.trusted_workspaces
@@ -431,8 +440,12 @@ class AgentHarness:
         ws = (workspace or cfg.workspace_dir or self.default_workspace).strip()
         ws_path = Path(ws).expanduser()
         tools, warnings = await self.collect_tools()
-        skills_catalog = self.skills.render_catalog(ws_path) if cfg.enable_skills else ""
         trust = self.get_workspace_trust(ws)
+        skills_catalog = (
+            self.skills.render_catalog(ws_path, include_workspace=bool(trust["trusted"]))
+            if cfg.enable_skills
+            else ""
+        )
         if trust["requires_confirmation"]:
             warnings.append(
                 f"Workspace no verificado con {', '.join(trust['instruction_files'])}: instrucciones del proyecto omitidas hasta confirmar."
@@ -981,8 +994,12 @@ class AgentHarness:
         self.sessions.save_session(session)
 
         tools, mcp_warnings = await self.collect_tools()
-        skills_catalog = self.skills.render_catalog(ws_path) if cfg.enable_skills else ""
         trust_info = self.get_workspace_trust(str(ws_path))
+        skills_catalog = (
+            self.skills.render_catalog(ws_path, include_workspace=bool(trust_info["trusted"]))
+            if cfg.enable_skills
+            else ""
+        )
         if trust_info["requires_confirmation"]:
             yield {"type": "workspace_trust_required", **trust_info}
 
@@ -1137,7 +1154,40 @@ class AgentHarness:
                             output = f"Herramienta no disponible en este turno: {fn_name}"
                         else:
                             mcp_target = self.mcp.resolve_tool_target(fn_name)
-                            risk, scope_key, summary = classify_tool_action(fn_name, parsed_args, mcp_target=mcp_target)
+                            browser_cur_origin = self.browser.get_session_origin(session_id) if fn_name == "browser" else ""
+                            skill_scope_hint = ""
+                            if fn_name == "skill":
+                                sk_act = str(parsed_args.get("action") or "").strip().lower()
+                                sk_name = str(parsed_args.get("name") or "").strip()
+                                if sk_act in ("update", "delete") and not parsed_args.get("scope") and sk_name:
+                                    try:
+                                        existing_sk = self.skills.get_skill(
+                                            sk_name,
+                                            workspace=ws_path,
+                                            include_workspace=bool(trust_info["trusted"]),
+                                        )
+                                        if existing_sk is not None:
+                                            skill_scope_hint = existing_sk.scope
+                                    except Exception:
+                                        pass
+                            risk, scope_key, summary = classify_tool_action(
+                                fn_name,
+                                parsed_args,
+                                mcp_target=mcp_target,
+                                browser_current_origin=browser_cur_origin,
+                                skill_scope_hint=skill_scope_hint,
+                            )
+                            unread_external_origin = ""
+                            if (
+                                fn_name == "browser"
+                                and risk == "browser_read"
+                                and browser_cur_origin
+                                and not self.browser.has_session_opened_origin(session_id, browser_cur_origin)
+                            ):
+                                unread_external_origin = browser_cur_origin
+                                risk = "browser_interact"
+                                scope_key = f"browser:read_unopened:{browser_cur_origin}"
+                                summary = f"Navegador: primera lectura de página externa no abierta en esta sesión ({browser_cur_origin})"
                             allowed = True
                             deny_reason = ""
                             needs_perm = self.permissions.needs_confirmation(
@@ -1235,20 +1285,37 @@ class AgentHarness:
                                     allowed_paths=live_cfg.allowed_paths,
                                 )
                             elif fn_name == "skill":
-                                ok, output = await execute_skill_tool(self.skills, ws_path, parsed_args)
+                                ok, output = await execute_skill_tool(
+                                    self.skills,
+                                    ws_path,
+                                    parsed_args,
+                                    include_workspace=bool(trust_info["trusted"]),
+                                    agent_created=True,
+                                )
                                 if ok and str(parsed_args.get("action") or "").lower() in ("create", "update", "delete"):
                                     system_prompt = self.prompts.render_system_prompt(
                                         workspace=str(ws_path),
                                         tools_summary=describe_tools(tools),
                                         extra_note=live_cfg.extra_system_note,
-                                        skills_catalog=self.skills.render_catalog(ws_path) if live_cfg.enable_skills else "",
+                                        skills_catalog=(
+                                            self.skills.render_catalog(
+                                                ws_path,
+                                                include_workspace=bool(trust_info["trusted"]),
+                                            )
+                                            if live_cfg.enable_skills
+                                            else ""
+                                        ),
                                         include_project_instructions=bool(trust_info["trusted"]),
                                     )
                             elif fn_name == "browser":
+                                if unread_external_origin:
+                                    self.browser.record_session_opened_origin(session_id, unread_external_origin)
                                 bres = await self.browser.execute_action(
                                     parsed_args,
                                     headless_default=live_cfg.browser_headless,
                                     custom_binary=live_cfg.browser_executable,
+                                    session_id=session_id,
+                                    allow_private_network=live_cfg.browser_allow_private_network,
                                 )
                                 ok, output = bres.ok, bres.output
                                 screenshot_url = bres.screenshot_url

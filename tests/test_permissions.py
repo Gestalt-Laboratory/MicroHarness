@@ -26,13 +26,14 @@ def test_classify_tool_actions_and_modes():
 
     assert classify_tool_action("skill", {"action": "list"})[:2] == ("read", "skill:read")
     assert classify_tool_action("skill", {"action": "read", "name": "s1"})[:2] == ("read", "skill:read")
-    assert classify_tool_action("skill", {"action": "create", "name": "s1"})[:2] == ("write", "skill:write")
+    assert classify_tool_action("skill", {"action": "create", "name": "s1"})[:2] == ("write", "skill:write:workspace")
+    assert classify_tool_action("skill", {"action": "create", "name": "s1", "scope": "global"})[:2] == ("write", "skill:write:global")
 
     assert classify_tool_action("browser", {"action": "snapshot"})[:2] == ("browser_read", "browser:read")
     assert classify_tool_action("browser", {"action": "screenshot"})[:2] == ("browser_read", "browser:read")
     assert classify_tool_action("browser", {"action": "tabs", "subaction": "list"})[:2] == ("browser_read", "browser:read")
     assert classify_tool_action("browser", {"action": "tabs", "subaction": "new"})[:2] == ("browser_interact", "browser:interact")
-    assert classify_tool_action("browser", {"action": "open", "url": "https://example.com"})[:2] == ("browser_interact", "browser:interact")
+    assert classify_tool_action("browser", {"action": "open", "url": "https://example.com"})[:2] == ("browser_interact", "browser:interact:https://example.com")
     assert classify_tool_action("browser", {"action": "eval", "script": "1+1"})[:2] == ("execute", "browser:eval")
 
     assert classify_tool_action("mcp__calc__add", {"a": 1})[:2] == ("mcp", "mcp:mcp__calc__add")

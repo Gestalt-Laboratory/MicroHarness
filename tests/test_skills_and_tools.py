@@ -99,6 +99,25 @@ async def test_skills_store_tool_and_prompt_injection(tmp_path: Path):
     assert ok_u is True
     assert harness.skills.get_skill("deploy-local", workspace=ws).content == "Nuevo contenido build"
 
+    # Agent-created skills start disabled until user activates them (#15); trust workspace (#14)
+    assert harness.skills.get_skill("fastapi-testing", workspace=ws).enabled is False
+    harness.skills.save_skill(
+        "fastapi-testing",
+        "Cómo probar endpoints locales",
+        "Usa siempre `TestClient(app, base_url='http://127.0.0.1:8787')`.",
+        enabled=True,
+        scope="global",
+    )
+    harness.skills.save_skill(
+        "deploy-local",
+        "Pasos de build del proyecto",
+        "Nuevo contenido build",
+        enabled=True,
+        scope="workspace",
+        workspace=ws,
+    )
+    harness.trust_workspace(str(ws), True)
+
     # Prompt injection with {{skills}} and fallback when customized system prompt omits {{skills}}
     rendered, _, _ = await harness.preview_system_prompt(str(ws))
     assert "fastapi-testing" in rendered and "deploy-local" in rendered
