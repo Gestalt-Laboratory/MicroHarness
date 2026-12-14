@@ -372,7 +372,7 @@ async def test_provider_connection(
             root_url = url_base[:-3] if url_base.endswith("/v1") else url_base
             candidate_urls.append(f"{root_url}/api/tags")
 
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
         last_status = None
         last_err = ""
         for target_url in candidate_urls:

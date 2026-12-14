@@ -32,10 +32,11 @@ hiddenimports = [
     "starlette",
     "pydantic",
     "httpx",
+    "keyring",
     *collect_submodules("micro_harness"),
 ]
 
-packages_to_collect = ["webview"]
+packages_to_collect = ["webview", "keyring"]
 if IS_WIN:
     packages_to_collect.extend(["pythonnet", "clr_loader"])
 

@@ -7,8 +7,10 @@ import fnmatch
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
@@ -144,6 +146,66 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+def _safe_read_bytes(target: Path, allowed_roots: list[Path]) -> bytes:
+    """Read *target* blocking symlinks and hard-linked files pointing elsewhere."""
+    if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"No es un archivo regular: {target}")
+            if st.st_nlink > 1:
+                raise PermissionError(f"Acceso rechazado a enlace duro (st_nlink={st.st_nlink}): {target}")
+            with os.fdopen(fd, "rb", closefd=True) as fh:
+                return fh.read()
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    st = target.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"No es un archivo regular: {target}")
+    if st.st_nlink > 1:
+        raise PermissionError(f"Acceso rechazado a enlace duro (st_nlink={st.st_nlink}): {target}")
+    return target.read_bytes()
+
+
+def _safe_write_text(target: Path, content: str) -> None:
+    """Write *content* atomically, refusing existing symlinks or hard links."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Verify no parent component inside target is a symlink race and existing target is safe
+    try:
+        st = target.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"No se permite escribir sobre un symlink: {target}")
+        if st.st_nlink > 1:
+            raise PermissionError(f"No se permite escribir sobre un enlace duro (st_nlink={st.st_nlink}): {target}")
+    except FileNotFoundError:
+        pass
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        # Re-check just before atomic swap
+        try:
+            st_after = target.lstat()
+            if stat.S_ISLNK(st_after.st_mode) or st_after.st_nlink > 1:
+                raise PermissionError(f"Destino reemplazado por symlink o enlace duro: {target}")
+        except FileNotFoundError:
+            pass
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _resolve_path(
     workspace: Path,
     raw_path: str,
@@ -179,7 +241,7 @@ def tool_read(
     if not target.is_file():
         return False, f"No es un archivo regular: {target}"
 
-    raw = target.read_bytes()
+    raw = _safe_read_bytes(target, [])
     if b"\x00" in raw[:4096]:
         return False, f"Archivo binario no legible como texto ({len(raw)} bytes): {target}"
 
@@ -207,8 +269,7 @@ def tool_write(
     allowed_paths: Optional[list[str]] = None,
 ) -> tuple[bool, str]:
     target = _resolve_path(workspace, path, allowed_paths=allowed_paths)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    _safe_write_text(target, content)
     line_count = len(content.splitlines())
     byte_count = len(content.encode("utf-8"))
     return True, f"Escrito {target} ({line_count} líneas, {byte_count} bytes)."
@@ -225,7 +286,7 @@ def tool_edit(
     if not target.exists() or not target.is_file():
         return False, f"Archivo no encontrado: {target}"
 
-    content = target.read_text(encoding="utf-8", errors="replace")
+    content = _safe_read_bytes(target, []).decode("utf-8", errors="replace")
     occurrences = content.count(old_text)
     if occurrences == 0:
         return False, f"No se encontró `old_text` exacto en {target}."
@@ -236,7 +297,7 @@ def tool_edit(
         )
 
     updated = content.replace(old_text, new_text, 1)
-    target.write_text(updated, encoding="utf-8")
+    _safe_write_text(target, updated)
     diff = "\n".join(
         difflib.unified_diff(
             content.splitlines(),

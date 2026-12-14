@@ -1,12 +1,16 @@
 """Transparent, file-backed editable prompt templates for micro_harness."""
 from __future__ import annotations
 
+import os
 import platform
+import stat
 from datetime import date
 from pathlib import Path
 from typing import Optional
 
 from pydantic import BaseModel
+
+from micro_harness.secrets import ensure_private_dir, write_private_text
 
 DEFAULT_SYSTEM_PROMPT = """Eres **MicroHarness**, un agente de programación y sistema local, directo y preciso.
 Trabajas directamente sobre el directorio de trabajo del usuario usando herramientas reales.
@@ -63,6 +67,40 @@ class PromptEntry(BaseModel):
     is_customized: bool
 
 
+def _is_safe_instruction_file(path: Path, ws_root: Path) -> bool:
+    """Reject symlinks, parent symlinks outside *ws_root*, and hard-linked files."""
+    try:
+        ws_resolved = ws_root.expanduser().resolve()
+    except OSError:
+        return False
+    cur = path
+    while cur != cur.parent:
+        if cur.is_symlink():
+            return False
+        if cur == ws_resolved:
+            break
+        cur = cur.parent
+    try:
+        resolved = path.resolve()
+        if not resolved.is_relative_to(ws_resolved):
+            return False
+        if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                    return False
+            finally:
+                os.close(fd)
+        else:
+            st = path.lstat()
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def find_project_instruction_files(workspace: Path) -> list[Path]:
     """Return existing instruction files (`AGENTS.md`, `CLAUDE.md`, `.pi/SYSTEM.md`)."""
     candidates = [
@@ -73,7 +111,9 @@ def find_project_instruction_files(workspace: Path) -> list[Path]:
     found: list[Path] = []
     for path in candidates:
         try:
-            if path.exists() and path.is_file() and path.read_text(encoding="utf-8", errors="replace").strip():
+            if not _is_safe_instruction_file(path, workspace):
+                continue
+            if path.read_text(encoding="utf-8", errors="replace").strip():
                 found.append(path)
         except OSError:
             continue
@@ -99,8 +139,7 @@ class PromptStore:
     """Stores editable Markdown prompt templates on disk under `<agent_dir>/prompts`."""
 
     def __init__(self, agent_dir: Path) -> None:
-        self.prompts_dir = agent_dir / "prompts"
-        self.prompts_dir.mkdir(parents=True, exist_ok=True)
+        self.prompts_dir = ensure_private_dir(agent_dir / "prompts")
         self._ensure_defaults()
 
     def _path_for(self, name: str) -> Path:
@@ -112,7 +151,7 @@ class PromptStore:
         for name, (_, default_text) in BUILTIN_PROMPTS.items():
             p = self.prompts_dir / f"{name}.md"
             if not p.exists():
-                p.write_text(default_text.rstrip() + "\n", encoding="utf-8")
+                write_private_text(p, default_text.rstrip() + "\n")
 
     def list_prompts(self) -> list[PromptEntry]:
         out: list[PromptEntry] = []
@@ -146,7 +185,7 @@ class PromptStore:
 
     def save_prompt(self, name: str, content: str) -> PromptEntry:
         p = self._path_for(name)
-        p.write_text(content, encoding="utf-8")
+        write_private_text(p, content)
         return self.get_prompt(name)
 
     def reset_prompt(self, name: str) -> PromptEntry:

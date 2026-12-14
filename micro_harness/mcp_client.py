@@ -14,6 +14,14 @@ from typing import Any, Literal, Mapping, Optional
 import httpx
 from pydantic import BaseModel, Field
 
+from micro_harness.secrets import (
+    CLEAR_SECRET_SENTINEL,
+    SecretStore,
+    is_masked_or_empty,
+    mask_secret,
+    write_private_text,
+)
+
 MCP_SAFE_ENV_KEYS = frozenset(
     {
         "PATH",
@@ -283,26 +291,55 @@ def _format_mcp_result(result: dict[str, Any]) -> tuple[bool, str]:
 class MCPManager:
     """Manages configured MCP servers (`<agent_dir>/mcp_servers.json`) and tool calls."""
 
-    def __init__(self, agent_dir: Path) -> None:
+    def __init__(self, agent_dir: Path, secrets: Optional[SecretStore] = None) -> None:
         self.config_file = agent_dir / "mcp_servers.json"
+        self._secrets = secrets or SecretStore(
+            service_name="micro_harness",
+            fallback_file=agent_dir / ".secrets.json",
+        )
         self._lock = threading.Lock()
-        self._servers = self._load()
         self._tool_map: dict[str, tuple[str, str]] = {}
+        self._servers = self._load()
+
+    @staticmethod
+    def _secret_key(server_name: str, section: str, key: str) -> str:
+        return f"mcp:{server_name}:{section}:{key}"
+
+    @staticmethod
+    def _scrub_server(srv: MCPServerConfig) -> MCPServerConfig:
+        scrubbed = srv.model_copy(deep=True)
+        scrubbed.env = {str(k): "" for k in scrubbed.env.keys()}
+        scrubbed.headers = {str(k): "" for k in scrubbed.headers.keys()}
+        return scrubbed
+
+    @staticmethod
+    def _mask_server(srv: MCPServerConfig) -> MCPServerConfig:
+        masked = srv.model_copy(deep=True)
+        masked.env = {str(k): mask_secret(v) for k, v in masked.env.items()}
+        masked.headers = {str(k): mask_secret(v) for k, v in masked.headers.items()}
+        return masked
+
+    def _write_scrubbed_servers(self, servers: list[MCPServerConfig]) -> None:
+        payload = json.dumps(
+            [self._scrub_server(s).model_dump(mode="json") for s in servers],
+            indent=2,
+            ensure_ascii=False,
+        ) + "\n"
+        write_private_text(self.config_file, payload)
 
     def _load(self) -> list[MCPServerConfig]:
         if not self.config_file.exists():
-            self.config_file.write_text("[]\n", encoding="utf-8")
+            self._write_scrubbed_servers([])
             return []
         try:
             raw = json.loads(self.config_file.read_text(encoding="utf-8"))
+            parsed: list[MCPServerConfig] = []
             if isinstance(raw, list):
-                return [MCPServerConfig.model_validate(item) for item in raw]
-            if isinstance(raw, dict) and isinstance(raw.get("mcpServers"), dict):
-                # Also accept Claude/Cursor style {"mcpServers": {...}}
-                out: list[MCPServerConfig] = []
+                parsed = [MCPServerConfig.model_validate(item) for item in raw]
+            elif isinstance(raw, dict) and isinstance(raw.get("mcpServers"), dict):
                 for name, cfg in raw["mcpServers"].items():
                     if isinstance(cfg, dict):
-                        out.append(
+                        parsed.append(
                             MCPServerConfig.model_validate(
                                 {
                                     "name": name,
@@ -311,7 +348,21 @@ class MCPManager:
                                 }
                             )
                         )
-                return out
+            migrated = False
+            for srv in parsed:
+                for section, mapping in (("env", srv.env), ("header", srv.headers)):
+                    for k in list(mapping.keys()):
+                        val = str(mapping.get(k) or "")
+                        skey = self._secret_key(srv.name, section, k)
+                        if val and not is_masked_or_empty(val):
+                            self._secrets.set_secret(skey, val)
+                            mapping[k] = val
+                            migrated = True
+                        else:
+                            mapping[k] = self._secrets.get_secret(skey)
+            if migrated:
+                self._write_scrubbed_servers(parsed)
+            return parsed
         except Exception:
             pass
         return []
@@ -320,22 +371,64 @@ class MCPManager:
         with self._lock:
             return [s.model_copy(deep=True) for s in self._servers]
 
+    def list_servers_masked(self) -> list[MCPServerConfig]:
+        with self._lock:
+            return [self._mask_server(s) for s in self._servers]
+
     def save_servers(self, servers: list[MCPServerConfig]) -> list[MCPServerConfig]:
         cleaned: list[MCPServerConfig] = []
         seen: set[str] = set()
-        for srv in servers:
-            key = srv.name.strip()
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            cleaned.append(srv.model_copy(update={"name": key}))
         with self._lock:
+            prev_by_name = {s.name: s for s in self._servers}
+            for srv in servers:
+                key = srv.name.strip()
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                prev = prev_by_name.get(key)
+                next_srv = srv.model_copy(update={"name": key}, deep=True)
+
+                for section, new_map, prev_map in (
+                    ("env", next_srv.env, prev.env if prev else {}),
+                    ("header", next_srv.headers, prev.headers if prev else {}),
+                ):
+                    resolved: dict[str, str] = {}
+                    # Delete secrets whose keys were removed
+                    for old_k in prev_map.keys():
+                        if old_k not in new_map:
+                            self._secrets.delete_secret(self._secret_key(key, section, old_k))
+                    for item_k, item_v in new_map.items():
+                        k_clean = str(item_k).strip()
+                        if not k_clean:
+                            continue
+                        v_str = str(item_v or "")
+                        skey = self._secret_key(key, section, k_clean)
+                        if v_str == CLEAR_SECRET_SENTINEL:
+                            self._secrets.delete_secret(skey)
+                            resolved[k_clean] = ""
+                        elif is_masked_or_empty(v_str):
+                            existing_val = prev_map.get(k_clean, "") or self._secrets.get_secret(skey)
+                            resolved[k_clean] = existing_val
+                        else:
+                            self._secrets.set_secret(skey, v_str)
+                            resolved[k_clean] = v_str
+                    if section == "env":
+                        next_srv.env = resolved
+                    else:
+                        next_srv.headers = resolved
+                cleaned.append(next_srv)
+
             self._servers = cleaned
-            self.config_file.write_text(
-                json.dumps([s.model_dump(mode="json") for s in cleaned], indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
+            self._write_scrubbed_servers(cleaned)
             return [s.model_copy(deep=True) for s in self._servers]
+
+    def clear_tool_map(self) -> None:
+        with self._lock:
+            self._tool_map.clear()
+
+    def resolve_tool_target(self, qualified_name: str) -> Optional[tuple[str, str]]:
+        with self._lock:
+            return self._tool_map.get(qualified_name)
 
     async def _rpc(
         self,
