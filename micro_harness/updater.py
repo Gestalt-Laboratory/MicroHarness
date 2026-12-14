@@ -332,6 +332,7 @@ class UpdateManager:
         prefs_filename: str = "update_prefs.json",
         asset_selector: Optional[Callable[[list[dict[str, Any]]], Optional[dict[str, Any]]]] = None,
         custom_installer: Optional[Callable[[Path, str], tuple[bool, str]]] = None,
+        version_filter: Optional[Callable[[str], bool]] = None,
     ) -> None:
         self.app_name = app_name
         self.current_version = current_version
@@ -346,6 +347,7 @@ class UpdateManager:
         self.shutdown_callback = shutdown_callback
         self.asset_selector = asset_selector
         self.custom_installer = custom_installer
+        self.version_filter = version_filter
         self.release_public_key_b64 = (
             release_public_key_b64
             if release_public_key_b64 is not None
@@ -516,6 +518,10 @@ class UpdateManager:
                         checksums_sig_url = validate_release_asset_url(aurl, self.github_repo)
 
                 newer = bool(clean_latest and is_newer_version(clean_latest, self.current_version))
+                incompatible_latest = False
+                if newer and self.version_filter is not None and not self.version_filter(clean_latest):
+                    newer = False
+                    incompatible_latest = True
                 self._state.latest_version = clean_latest or tag
                 self._state.release_url = release_url
                 self._state.release_name = release_name
@@ -537,6 +543,11 @@ class UpdateManager:
                 if newer:
                     self._state.status = "available"
                     self._state.message = f"Nueva versión disponible: v{self._state.latest_version}"
+                elif incompatible_latest:
+                    self._state.status = "up_to_date"
+                    self._state.message = (
+                        f"La versión v{clean_latest} está fuera del rango compatible con esta aplicación."
+                    )
                 else:
                     self._state.status = "up_to_date"
                     self._state.message = f"Estás en la última versión (v{self.current_version})."

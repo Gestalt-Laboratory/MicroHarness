@@ -101,29 +101,51 @@ def _is_safe_instruction_file(path: Path, ws_root: Path) -> bool:
     return True
 
 
-def find_project_instruction_files(workspace: Path) -> list[Path]:
-    """Return existing instruction files (`AGENTS.md`, `CLAUDE.md`, `.pi/SYSTEM.md`)."""
+def find_project_instruction_files(workspace: Path, *, include_skills: bool = True) -> list[Path]:
+    """Return existing instruction files (`AGENTS.md`, `CLAUDE.md`, `.pi/SYSTEM.md`, workspace skills)."""
+    ws_exp = workspace.expanduser()
     candidates = [
-        workspace / "AGENTS.md",
-        workspace / "CLAUDE.md",
-        workspace / ".pi" / "SYSTEM.md",
+        ws_exp / "AGENTS.md",
+        ws_exp / "CLAUDE.md",
+        ws_exp / ".pi" / "SYSTEM.md",
     ]
     found: list[Path] = []
     for path in candidates:
         try:
-            if not _is_safe_instruction_file(path, workspace):
+            if not _is_safe_instruction_file(path, ws_exp):
                 continue
             if path.read_text(encoding="utf-8", errors="replace").strip():
                 found.append(path)
         except OSError:
             continue
+
+    if include_skills:
+        dot_dir = ws_exp / ".microharness"
+        skills_dir = dot_dir / "skills"
+        try:
+            ws_res = ws_exp.resolve()
+            if (
+                not dot_dir.is_symlink()
+                and not skills_dir.is_symlink()
+                and skills_dir.exists()
+                and skills_dir.is_dir()
+                and skills_dir.resolve().is_relative_to(ws_res)
+            ):
+                for sub in sorted(skills_dir.iterdir(), key=lambda p: p.name.lower()):
+                    if sub.is_symlink() or not sub.is_dir():
+                        continue
+                    sf = sub / "SKILL.md"
+                    if _is_safe_instruction_file(sf, ws_exp) and sf.read_text(encoding="utf-8", errors="replace").strip():
+                        found.append(sf)
+        except OSError:
+            pass
     return found
 
 
 def load_project_instructions(workspace: Path) -> str:
     """Load AGENTS.md / CLAUDE.md / .pi/SYSTEM.md from workspace if present."""
     sections: list[str] = []
-    for path in find_project_instruction_files(workspace):
+    for path in find_project_instruction_files(workspace, include_skills=False):
         try:
             text = path.read_text(encoding="utf-8", errors="replace").strip()
             if text:

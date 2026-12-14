@@ -385,8 +385,8 @@ def create_agent_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/browser/state")
-    async def get_browser_state() -> dict[str, Any]:
-        return harness.browser.get_state()
+    async def get_browser_state(session_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
+        return harness.browser.get_state(session_id=session_id)
 
     @router.post("/browser/action")
     async def run_browser_action(body: BrowserActionBody) -> dict[str, Any]:
@@ -396,6 +396,7 @@ def create_agent_router(
             args,
             headless_default=cfg.browser_headless,
             custom_binary=cfg.browser_executable,
+            allow_private_network=cfg.browser_allow_private_network,
         )
         return {
             "ok": res.ok,
