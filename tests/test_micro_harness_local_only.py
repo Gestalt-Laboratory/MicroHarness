@@ -99,3 +99,132 @@ def test_websockets_from_other_sites_are_closed(origin: str, accepted: bool):
             with client.websocket_connect("ws://127.0.0.1:7860/ws/logs", headers={"Origin": origin}) as ws:
                 ws.receive_text()
         assert exc.value.code == 1008
+
+
+def test_issue19_cli_serve_non_loopback_generates_lan_token(monkeypatch, tmp_path: Path):
+    import os
+    import sys
+
+    import micro_harness.__main__ as mh_main
+
+    # Record MICROHARNESS_LAN_TOKEN in monkeypatch teardown even when unset initially.
+    monkeypatch.setenv("MICROHARNESS_LAN_TOKEN", "")
+    monkeypatch.delenv("MICROHARNESS_LAN_TOKEN", raising=False)
+    monkeypatch.setattr(mh_main.uvicorn, "run", lambda app, host, port: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "micro_harness",
+            "--serve",
+            "--host",
+            "0.0.0.0",
+            "--agent-dir",
+            str(tmp_path / "agent"),
+            "--workspace",
+            str(tmp_path),
+        ],
+    )
+    mh_main.main()
+    assert os.environ.get("MICROHARNESS_LAN_TOKEN", "").strip() != ""
+
+
+def test_issue19_cli_serve_loopback_does_not_generate_lan_token(monkeypatch, tmp_path: Path):
+    import os
+    import sys
+
+    import micro_harness.__main__ as mh_main
+
+    monkeypatch.delenv("MICROHARNESS_LAN_TOKEN", raising=False)
+    monkeypatch.setattr(mh_main.uvicorn, "run", lambda app, host, port: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "micro_harness",
+            "--serve",
+            "--host",
+            "127.0.0.1",
+            "--agent-dir",
+            str(tmp_path / "agent"),
+            "--workspace",
+            str(tmp_path),
+        ],
+    )
+    mh_main.main()
+    assert os.environ.get("MICROHARNESS_LAN_TOKEN") is None
+
+
+@pytest.mark.anyio
+async def test_issue19_middleware_rejects_remote_client_without_token(monkeypatch):
+    monkeypatch.delenv("MICROHARNESS_LAN_TOKEN", raising=False)
+    inner_called = False
+
+    async def inner(scope, receive, send):
+        nonlocal inner_called
+        inner_called = True
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    mw = LocalOnlyMiddleware(inner, auth_token_env_var="MICROHARNESS_LAN_TOKEN")
+
+    async def noop_receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    # Remote client spoofing Host: 127.0.0.1:8787 without token -> 403 HTTP
+    http_msgs = []
+
+    async def capture_http(msg):
+        http_msgs.append(msg)
+
+    await mw(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/agent/config",
+            "headers": [(b"host", b"127.0.0.1:8787")],
+            "client": ("192.168.1.66", 54321),
+        },
+        noop_receive,
+        capture_http,
+    )
+    assert inner_called is False
+    assert http_msgs[0]["status"] == 403
+
+    # Remote client WebSocket without token -> close 1008
+    ws_msgs = []
+
+    async def capture_ws(msg):
+        ws_msgs.append(msg)
+
+    await mw(
+        {
+            "type": "websocket",
+            "path": "/ws/logs",
+            "headers": [(b"host", b"127.0.0.1:8787")],
+            "client": ("192.168.1.66", 54322),
+        },
+        noop_receive,
+        capture_ws,
+    )
+    assert ws_msgs == [{"type": "websocket.close", "code": 1008}]
+
+    # Loopback client without token -> allowed (200)
+    local_msgs = []
+
+    async def capture_local(msg):
+        local_msgs.append(msg)
+
+    await mw(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/agent/config",
+            "headers": [(b"host", b"127.0.0.1:8787")],
+            "client": ("127.0.0.1", 54323),
+        },
+        noop_receive,
+        capture_local,
+    )
+    assert inner_called is True
+    assert local_msgs[0]["status"] == 200
