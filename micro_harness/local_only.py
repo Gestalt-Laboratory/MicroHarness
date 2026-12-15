@@ -251,6 +251,17 @@ class LocalOnlyMiddleware:
         expected_token = self._effective_token()
         path = str(scope.get("path") or "/")
 
+        if self._is_remote_client(scope) and not expected_token:
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            await self._send_text(
+                send,
+                403,
+                "Acceso remoto rechazado: se requiere MICROHARNESS_LAN_TOKEN para conexiones fuera de loopback.",
+            )
+            return
+
         if expected_token:
             if scope["type"] == "http" and scope.get("method") == "GET" and not path.startswith("/api/"):
                 raw_qs = (scope.get("query_string") or b"").decode("latin-1")

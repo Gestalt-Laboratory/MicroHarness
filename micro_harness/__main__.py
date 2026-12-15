@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import secrets
 import string
 import sys
 from contextlib import asynccontextmanager
@@ -16,7 +17,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from micro_harness.engine import AgentHarness, EndpointInfo
-from micro_harness.local_only import LocalOnlyMiddleware
+from micro_harness.local_only import LocalOnlyMiddleware, is_loopback_host
 from micro_harness.router import create_agent_router
 from micro_harness.updater import UpdateManager, create_updates_router
 from micro_harness.version import APP_NAME as MH_APP_NAME, APP_VERSION as MH_APP_VERSION, GITHUB_REPO as MH_GITHUB_REPO
@@ -324,6 +325,22 @@ async def run_interactive_cli(
         await harness.close()
 
 
+def ensure_lan_token_for_host(host: str) -> str:
+    """Ensure MICROHARNESS_LAN_TOKEN is set when binding to a non-loopback address."""
+    if is_loopback_host(host):
+        return ""
+    existing = os.environ.get("MICROHARNESS_LAN_TOKEN", "").strip()
+    if existing:
+        return existing
+    token = secrets.token_urlsafe(32)
+    os.environ["MICROHARNESS_LAN_TOKEN"] = token
+    print(
+        f"[MicroHarness] Binding fuera de loopback ({host}): "
+        "token LAN generado automáticamente en MICROHARNESS_LAN_TOKEN."
+    )
+    return token
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="MicroHarness — Standalone Agentic Harness")
     parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1", help="OpenAI-compatible /v1 endpoint")
@@ -340,6 +357,7 @@ def main() -> None:
     workspace = Path(args.workspace).expanduser().resolve()
 
     if args.serve:
+        ensure_lan_token_for_host(args.host)
         app = build_standalone_app(
             agent_dir, workspace, args.base_url, args.model, args.api_key, allowed_hosts=[args.host]
         )
