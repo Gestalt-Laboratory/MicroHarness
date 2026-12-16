@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +93,10 @@ async def test_browser_actions_with_mocked_cdp(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(mgr, "_refresh_tabs", fake_refresh_tabs)
     monkeypatch.setattr(mgr, "_cdp", fake_cdp)
     monkeypatch.setattr(mgr, "_close_internal", fake_close_internal)
+    monkeypatch.setattr(
+        "micro_harness.browser.socket.getaddrinfo",
+        lambda host, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
 
     r_open = await mgr.execute_action({"action": "open", "url": "example.com"})
     assert r_open.ok is True
