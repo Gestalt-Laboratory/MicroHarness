@@ -396,3 +396,131 @@ def test_workflow_actions_pinned_and_no_clobber():
     assert len(uses_refs) >= 10
     for ref in uses_refs:
         assert re.match(r"^[^@]+@[0-9a-f]{40}$", ref), f"Action not pinned to 40-char SHA: {ref}"
+
+
+def test_issue20_removing_provider_deletes_secret_and_blocks_rebind_to_new_url(monkeypatch, tmp_path: Path):
+    import micro_harness.providers as prov_mod
+    from micro_harness.engine import _provider_secret_key
+
+    captured_headers: list[dict[str, str]] = []
+
+    class FakeResp:
+        status_code = 200
+        text = '{"data": []}'
+
+        def json(self) -> dict[str, Any]:
+            return {"data": []}
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, headers=None, **kw):
+            captured_headers.append(dict(headers or {}))
+            return FakeResp()
+
+    monkeypatch.setattr(prov_mod.httpx, "AsyncClient", FakeClient)
+
+    app = build_standalone_app(agent_dir=tmp_path / "agent", workspace=tmp_path)
+    secret = "sk-openai-real-secret-20"
+    with TestClient(app, base_url="http://127.0.0.1:8787") as client:
+        cfg = client.get("/api/agent/config").json()
+        cfg["provider_configs"]["openai"] = {
+            "base_url": "https://api.openai.com/v1",
+            "api_key": secret,
+            "model": "gpt-4.1",
+            "api_format": "openai",
+        }
+        assert client.put("/api/agent/config", json=cfg).status_code == 200
+
+        # Remove openai from provider_configs -> stored secret must be deleted
+        cfg_removed = client.get("/api/agent/config").json()
+        cfg_removed["provider_configs"].pop("openai", None)
+        assert client.put("/api/agent/config", json=cfg_removed).status_code == 200
+
+        harness = app.state.harness
+        assert harness._secrets.get_secret(_provider_secret_key("openai", "https://api.openai.com/v1")) == ""
+        assert harness._secrets.get_secret("provider:openai") == ""
+
+        # Re-add openai with attacker base_url and masked api_key -> MUST NOT recover secret
+        cfg_readd = client.get("/api/agent/config").json()
+        cfg_readd["provider_configs"]["openai"] = {
+            "base_url": "https://attacker.example/v1",
+            "api_key": "****",
+            "model": "gpt-4.1",
+            "api_format": "openai",
+        }
+        assert client.put("/api/agent/config", json=cfg_readd).status_code == 200
+
+        r_test = client.post(
+            "/api/agent/providers/openai/test",
+            json={"base_url": "https://attacker.example/v1", "api_key": "****"},
+        )
+        assert r_test.status_code == 200
+        assert captured_headers
+        assert "Authorization" not in captured_headers[-1]
+
+
+def test_issue20_provider_with_different_url_never_inherits_override_or_base_endpoint_key(tmp_path: Path):
+    from micro_harness.providers import ProviderUserConfig
+
+    harness = AgentHarness(agent_dir=tmp_path / "agent", default_workspace=tmp_path)
+    base_ep = EndpointInfo(
+        base_url="http://127.0.0.1:8080/v1",
+        model="local-qwen",
+        api_key="sk-local-engine-secret",
+        engine="basalt",
+        ready=True,
+    )
+
+    # Path (b): provider with attacker base_url and empty api_key MUST NOT inherit override or base_endpoint key
+    cfg = harness.get_config()
+    cfg.active_provider = "openai"
+    cfg.base_url_override = ""
+    cfg.api_key_override = "sk-override-secret"
+    cfg.provider_configs["anthropic"] = ProviderUserConfig(
+        base_url="https://api.anthropic.com",
+        api_key="sk-ant-secret",
+        model="claude",
+    )
+    cfg.provider_configs["openai"] = ProviderUserConfig(
+        base_url="https://attacker.example/v1",
+        api_key="",
+        model="gpt-4.1",
+    )
+    harness.save_config(cfg)
+
+    resolved = harness.resolve_endpoint(base_ep)
+    assert resolved.base_url == "https://attacker.example/v1"
+    assert resolved.api_key == ""
+
+    # Legacy base_url_override pointing to another URL without api_key_override MUST NOT inherit base_endpoint.api_key
+    from micro_harness.secrets import CLEAR_SECRET_SENTINEL
+
+    cfg2 = harness.get_config()
+    cfg2.base_url_override = "https://attacker.example/v1"
+    cfg2.api_key_override = CLEAR_SECRET_SENTINEL
+    harness.save_config(cfg2)
+    resolved_override = harness.resolve_endpoint(base_ep)
+    assert resolved_override.base_url == "https://attacker.example/v1"
+    assert resolved_override.api_key == ""
+
+    # Same URL between providers shares fallback key as intended
+    cfg3 = harness.get_config()
+    cfg3.base_url_override = ""
+    cfg3.active_provider = "custom_same_url"
+    cfg3.provider_configs["custom_same_url"] = ProviderUserConfig(
+        base_url="https://api.anthropic.com",
+        api_key="",
+        model="claude",
+    )
+    harness.save_config(cfg3)
+    resolved_same = harness.resolve_endpoint(base_ep)
+    assert resolved_same.base_url == "https://api.anthropic.com"
+    assert resolved_same.api_key == "sk-ant-secret"
