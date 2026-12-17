@@ -146,29 +146,41 @@ CORE_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
-def _safe_read_bytes(target: Path, allowed_roots: list[Path]) -> bytes:
+def _safe_read_bytes(
+    target: Path,
+    allowed_roots: list[Path],
+    *,
+    max_bytes: Optional[int] = None,
+) -> bytes:
     """Read *target* blocking symlinks and hard-linked files pointing elsewhere."""
     if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
         fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+        fh = None
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise PermissionError(f"No es un archivo regular: {target}")
             if st.st_nlink > 1:
                 raise PermissionError(f"Acceso rechazado a enlace duro (st_nlink={st.st_nlink}): {target}")
-            with os.fdopen(fd, "rb", closefd=True) as fh:
+            if max_bytes is not None and st.st_size > max_bytes:
+                raise ValueError(f"Archivo demasiado grande para leer: {target}")
+            fh = os.fdopen(fd, "rb", closefd=True)
+            with fh:
                 return fh.read()
         except BaseException:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            if fh is None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             raise
     st = target.lstat()
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise PermissionError(f"No es un archivo regular: {target}")
     if st.st_nlink > 1:
         raise PermissionError(f"Acceso rechazado a enlace duro (st_nlink={st.st_nlink}): {target}")
+    if max_bytes is not None and st.st_size > max_bytes:
+        raise ValueError(f"Archivo demasiado grande para leer: {target}")
     return target.read_bytes()
 
 
@@ -520,14 +532,15 @@ def tool_grep(
     matches: list[str] = []
     truncated = False
 
-    def _search_file(file_path: Path, display_rel: str) -> None:
+    def _search_file(file_path: Path, display_rel: str, *, raise_on_permission: bool = False) -> None:
         nonlocal truncated
         try:
-            st = file_path.stat()
-            if st.st_size > MAX_GREP_FILE_BYTES:
-                return
-            raw = file_path.read_bytes()
-        except OSError:
+            raw = _safe_read_bytes(file_path, [], max_bytes=MAX_GREP_FILE_BYTES)
+        except PermissionError:
+            if raise_on_permission:
+                raise
+            return
+        except (OSError, ValueError):
             return
         if b"\x00" in raw[:4096]:
             return
@@ -541,7 +554,7 @@ def tool_grep(
                     return
 
     if target.is_file():
-        _search_file(target, target.name)
+        _search_file(target, target.name, raise_on_permission=True)
     else:
         gfilter = (glob_filter or "").strip()
         for fpath, rel in _iter_workspace_files(target):

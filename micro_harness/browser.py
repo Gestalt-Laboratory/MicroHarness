@@ -286,15 +286,17 @@ def _is_private_or_local_host(hostname: str, *, resolve_dns: bool = False) -> bo
     if resolve_dns:
         try:
             infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-            for info in infos:
-                addr = info[4][0].split("%", 1)[0]
-                try:
-                    if _is_blocked_ip(ipaddress.ip_address(addr)):
-                        return True
-                except ValueError:
-                    continue
         except OSError:
-            pass
+            return True
+        if not infos:
+            return True
+        for info in infos:
+            addr = info[4][0].split("%", 1)[0]
+            try:
+                if _is_blocked_ip(ipaddress.ip_address(addr)):
+                    return True
+            except ValueError:
+                return True
     return False
 
 
@@ -436,11 +438,15 @@ class NativeBrowserManager:
         entry = self._session_contexts.setdefault(
             session_id,
             {
+                "initialized": False,
                 "context_id": f"ctx-{session_id}",
                 "target_id": self._target_id,
+                "target_ids": set(),
+                "ws_url": "",
                 "opened_origins": set(),
                 "current_url": "",
                 "current_title": "",
+                "last_elements": [],
                 "tabs": [],
             },
         )
@@ -526,25 +532,34 @@ class NativeBrowserManager:
             pages = [t for t in r.json() if isinstance(t, dict) and t.get("type") == "page"]
         self._tab_ws_urls.clear()
         sanitized_tabs: list[dict[str, Any]] = []
+        sess = self._session_contexts.get(sid) if sid else None
+        sess_target_ids: set[str] = set(sess.get("target_ids") or ()) if sess else set()
+        has_sess_pages = bool(
+            sess_target_ids and any(str(t.get("id") or "") in sess_target_ids for t in pages)
+        )
         active_target = (
-            str(self._session_contexts[sid].get("target_id") or self._target_id)
-            if sid and sid in self._session_contexts
+            str(sess.get("target_id") or self._target_id)
+            if sess
             else self._target_id
         )
-        for idx, t in enumerate(pages):
+        tab_idx = 0
+        for t in pages:
             tid = str(t.get("id") or "")
             raw_ws = str(t.get("webSocketDebuggerUrl") or "")
             if tid and raw_ws:
                 self._tab_ws_urls[tid] = raw_ws
+            if has_sess_pages and tid not in sess_target_ids:
+                continue
             sanitized_tabs.append(
                 {
-                    "index": idx,
+                    "index": tab_idx,
                     "id": tid,
                     "title": str(t.get("title") or ""),
                     "url": str(t.get("url") or ""),
                     "active": tid == active_target,
                 }
             )
+            tab_idx += 1
         self.tabs = sanitized_tabs
         if sid and sid in self._session_contexts:
             self._session_contexts[sid]["tabs"] = [dict(t) for t in sanitized_tabs]
@@ -635,10 +650,48 @@ class NativeBrowserManager:
         await self._connect_ws(str(target["webSocketDebuggerUrl"]))
         await self._refresh_tabs()
 
+    async def _switch_to_target(self, target_id: str, ws_url: str = "") -> str:
+        """Connect the CDP websocket to *target_id* when its debugger URL is available."""
+        resolved_ws = ws_url or self._tab_ws_urls.get(target_id, "")
+        if not resolved_ws and target_id and self._port:
+            try:
+                await self._refresh_tabs()
+            except Exception:
+                pass
+            resolved_ws = self._tab_ws_urls.get(target_id, "")
+            if not resolved_ws and self._proc is not None:
+                await asyncio.sleep(0.05)
+                try:
+                    await self._refresh_tabs()
+                except Exception:
+                    pass
+                resolved_ws = self._tab_ws_urls.get(target_id, "")
+
+        if target_id:
+            self._target_id = target_id
+        if resolved_ws and (self._ws is None or self._ws_url != resolved_ws):
+            await self._connect_ws(resolved_ws)
+        return resolved_ws
+
     async def _ensure_session_context(self, session_id: str) -> dict[str, Any]:
         sid = session_id or "default"
+        self._active_session_id = sid
         existing = self._session_contexts.get(sid)
-        if existing is not None:
+        if existing is not None and existing.get("initialized"):
+            self.current_url = str(existing.get("current_url") or "")
+            self.current_title = str(existing.get("current_title") or "")
+            self.last_elements = list(existing.get("last_elements") or [])
+            self.tabs = list(existing.get("tabs") or [])
+            target_id = str(existing.get("target_id") or "")
+            ws_url = str(existing.get("ws_url") or "")
+            if target_id and (
+                self._target_id != target_id
+                or (ws_url and self._ws_url != ws_url)
+                or (not ws_url and self._proc is not None)
+            ):
+                new_ws = await self._switch_to_target(target_id, ws_url)
+                if new_ws:
+                    existing["ws_url"] = new_ws
             return existing
 
         ctx_id = ""
@@ -669,20 +722,43 @@ class NativeBrowserManager:
             pass
 
         entry: dict[str, Any] = {
+            "initialized": True,
             "context_id": ctx_id or f"local-{sid}-{uuid.uuid4().hex[:6]}",
             "target_id": target_id,
-            "opened_origins": set(),
+            "target_ids": {target_id} if target_id else set(),
+            "ws_url": "",
+            "opened_origins": set(existing.get("opened_origins", set())) if existing else set(),
             "current_url": "",
             "current_title": "",
+            "last_elements": [],
             "tabs": [],
         }
         self._session_contexts[sid] = entry
+        self.current_url = ""
+        self.current_title = ""
+        self.last_elements = []
+        self.tabs = []
+
+        if target_id and (self._target_id != target_id or self._proc is not None):
+            ws_url = await self._switch_to_target(target_id)
+            if ws_url:
+                entry["ws_url"] = ws_url
         return entry
 
     async def close_session(self, session_id: str) -> None:
         async with self._lock:
             entry = self._session_contexts.pop(session_id, None)
-            if entry and entry.get("context_id") and not str(entry["context_id"]).startswith("local-"):
+            if not entry:
+                return
+            if entry.get("ws_url") and self._ws_url == entry.get("ws_url") and self._ws is not None:
+                try:
+                    await self._ws.close()
+                except Exception:
+                    pass
+                self._ws = None
+                self._ws_url = ""
+                self._target_id = ""
+            if entry.get("context_id") and not str(entry["context_id"]).startswith("local-"):
                 try:
                     await self._cdp(
                         "Target.disposeBrowserContext",
@@ -825,6 +901,7 @@ class NativeBrowserManager:
         if session_id and session_id in self._session_contexts:
             self._session_contexts[session_id]["current_url"] = self.current_url
             self._session_contexts[session_id]["current_title"] = self.current_title
+            self._session_contexts[session_id]["last_elements"] = list(self.last_elements)
         return snap
 
     def _prune_screenshots(self) -> None:
@@ -1073,7 +1150,8 @@ class NativeBrowserManager:
                         if arguments.get("headless") is not None
                         else (not self.headless)
                     )
-                    saved_url = self.current_url
+                    sess_entry = self._get_session_entry(session_id)
+                    saved_url = str(sess_entry.get("current_url") or "") if sess_entry else self.current_url
                     await self._close_internal()
                     await self._ensure_browser(headless=want_headless, custom_binary=custom_binary)
                     await self._ensure_session_context(session_id)
@@ -1398,14 +1476,37 @@ class NativeBrowserManager:
                     if sub == "new":
                         new_url = url or "about:blank"
                         self._blocked_navigation_reason = ""
-                        async with httpx.AsyncClient(timeout=5.0) as client:
-                            r = await client.put(f"http://127.0.0.1:{self._port}/json/new?{urllib.parse.quote(new_url)}")
-                            r.raise_for_status()
-                            nt = r.json()
-                        self._target_id = str(nt.get("id") or "")
-                        if session_id in self._session_contexts:
-                            self._session_contexts[session_id]["target_id"] = self._target_id
-                        await self._connect_ws(str(nt["webSocketDebuggerUrl"]))
+                        sess_entry = self._get_session_entry(session_id)
+                        ctx_id = str(sess_entry.get("context_id") or "") if sess_entry else ""
+                        if ctx_id and not ctx_id.startswith("local-"):
+                            tgt = await self._cdp(
+                                "Target.createTarget",
+                                {"url": "about:blank", "browserContextId": ctx_id},
+                                timeout=5.0,
+                            )
+                            new_tid = str((tgt or {}).get("targetId") or "")
+                            new_ws = await self._switch_to_target(new_tid)
+                            if sess_entry is not None:
+                                sess_entry["target_id"] = self._target_id
+                                sess_entry.setdefault("target_ids", set()).add(self._target_id)
+                                if new_ws:
+                                    sess_entry["ws_url"] = new_ws
+                            if new_url and new_url != "about:blank":
+                                await self._cdp("Page.navigate", {"url": new_url})
+                        else:
+                            async with httpx.AsyncClient(timeout=5.0) as client:
+                                r = await client.put(
+                                    f"http://127.0.0.1:{self._port}/json/new?{urllib.parse.quote(new_url)}"
+                                )
+                                r.raise_for_status()
+                                nt = r.json()
+                            self._target_id = str(nt.get("id") or "")
+                            new_ws = str(nt.get("webSocketDebuggerUrl") or "")
+                            if sess_entry is not None:
+                                sess_entry["target_id"] = self._target_id
+                                sess_entry.setdefault("target_ids", set()).add(self._target_id)
+                                sess_entry["ws_url"] = new_ws
+                            await self._connect_ws(new_ws)
                         await self._wait_for_settle(3.0)
                         snap = await self._index_and_snapshot(session_id)
                         blocked = await self._enforce_current_url_policy(snap, allow_private_network, session_id)
@@ -1437,9 +1538,11 @@ class NativeBrowserManager:
                         async with httpx.AsyncClient(timeout=5.0) as client:
                             await client.get(f"http://127.0.0.1:{self._port}/json/activate/{chosen['id']}")
                         self._target_id = chosen["id"]
+                        ws_target = self._tab_ws_urls.get(chosen["id"], "")
                         if session_id in self._session_contexts:
                             self._session_contexts[session_id]["target_id"] = self._target_id
-                        ws_target = self._tab_ws_urls.get(chosen["id"], "")
+                            if ws_target:
+                                self._session_contexts[session_id]["ws_url"] = ws_target
                         if ws_target:
                             await self._connect_ws(ws_target)
                         snap = await self._index_and_snapshot(session_id)
@@ -1465,11 +1568,14 @@ class NativeBrowserManager:
                         async with httpx.AsyncClient(timeout=5.0) as client:
                             await client.get(f"http://127.0.0.1:{self._port}/json/close/{chosen['id']}")
                         tabs_after = await self._refresh_tabs()
+                        if session_id in self._session_contexts:
+                            self._session_contexts[session_id].get("target_ids", set()).discard(chosen["id"])
                         if chosen["id"] == self._target_id and tabs_after:
                             self._target_id = tabs_after[0]["id"]
+                            ws_target = self._tab_ws_urls.get(tabs_after[0]["id"], "")
                             if session_id in self._session_contexts:
                                 self._session_contexts[session_id]["target_id"] = self._target_id
-                            ws_target = self._tab_ws_urls.get(tabs_after[0]["id"], "")
+                                self._session_contexts[session_id]["ws_url"] = ws_target
                             if ws_target:
                                 await self._connect_ws(ws_target)
                         snap = await self._index_and_snapshot(session_id)

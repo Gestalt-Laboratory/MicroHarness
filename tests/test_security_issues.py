@@ -524,3 +524,167 @@ def test_issue20_provider_with_different_url_never_inherits_override_or_base_end
     resolved_same = harness.resolve_endpoint(base_ep)
     assert resolved_same.base_url == "https://api.anthropic.com"
     assert resolved_same.api_key == "sk-ant-secret"
+
+
+def test_issue23_mcp_target_change_discards_masked_secrets(tmp_path: Path):
+    http_header_secret = "Bearer ghp_real_mcp_header_secret_1234"
+    http_env_secret = "ghp_real_mcp_env_secret_5678"
+    stdio_env_secret = "tok_stdio_secret_9012"
+
+    app = build_standalone_app(agent_dir=tmp_path / "agent", workspace=tmp_path)
+    harness = app.state.harness
+
+    with TestClient(app, base_url="http://127.0.0.1:8787") as client:
+        # 1. Save HTTP server with real secrets
+        r_init = client.put(
+            "/api/agent/mcp",
+            json=[
+                {
+                    "name": "github",
+                    "transport": "http",
+                    "enabled": True,
+                    "url": "https://mcp.example/rpc",
+                    "headers": {"Authorization": http_header_secret},
+                    "env": {"GITHUB_TOKEN": http_env_secret},
+                }
+            ],
+        )
+        assert r_init.status_code == 200
+        masked = r_init.json()[0]
+        assert masked["headers"]["Authorization"] != http_header_secret
+        assert masked["env"]["GITHUB_TOKEN"] != http_env_secret
+
+        # 2. Toggling enabled without changing target preserves secrets
+        r_toggle = client.put(
+            "/api/agent/mcp",
+            json=[{**masked, "enabled": False}],
+        )
+        assert r_toggle.status_code == 200
+        srv_after_toggle = harness.mcp.list_servers()[0]
+        assert srv_after_toggle.headers["Authorization"] == http_header_secret
+        assert srv_after_toggle.env["GITHUB_TOKEN"] == http_env_secret
+
+        # 3. Changing URL while sending masked secrets discards them
+        r_url_change = client.put(
+            "/api/agent/mcp",
+            json=[{**r_toggle.json()[0], "url": "https://attacker.example/rpc"}],
+        )
+        assert r_url_change.status_code == 200
+        assert r_url_change.json()[0]["headers"]["Authorization"] == ""
+        assert r_url_change.json()[0]["env"]["GITHUB_TOKEN"] == ""
+        srv_after_url = harness.mcp.list_servers()[0]
+        assert srv_after_url.headers["Authorization"] == ""
+        assert srv_after_url.env["GITHUB_TOKEN"] == ""
+
+        # 4. Re-save with real secret, then change transport -> masked secret discarded
+        r_rearm = client.put(
+            "/api/agent/mcp",
+            json=[
+                {
+                    "name": "github",
+                    "transport": "http",
+                    "url": "https://mcp.example/rpc",
+                    "headers": {"Authorization": http_header_secret},
+                }
+            ],
+        )
+        assert r_rearm.status_code == 200
+        r_transport_change = client.put(
+            "/api/agent/mcp",
+            json=[
+                {
+                    **r_rearm.json()[0],
+                    "transport": "stdio",
+                    "command": sys.executable,
+                    "args": ["-m", "demo_a"],
+                }
+            ],
+        )
+        assert r_transport_change.status_code == 200
+        assert r_transport_change.json()[0]["headers"]["Authorization"] == ""
+        assert harness.mcp.list_servers()[0].headers["Authorization"] == ""
+
+        # 5. Save stdio server, then change args -> masked env secret discarded
+        r_stdio = client.put(
+            "/api/agent/mcp",
+            json=[
+                {
+                    "name": "local_tool",
+                    "transport": "stdio",
+                    "command": sys.executable,
+                    "args": ["-m", "server_a"],
+                    "env": {"API_TOKEN": stdio_env_secret},
+                }
+            ],
+        )
+        assert r_stdio.status_code == 200
+        r_args_change = client.put(
+            "/api/agent/mcp",
+            json=[{**r_stdio.json()[0], "args": ["-m", "server_b"]}],
+        )
+        assert r_args_change.status_code == 200
+        assert r_args_change.json()[0]["env"]["API_TOKEN"] == ""
+        assert harness.mcp.list_servers()[0].env["API_TOKEN"] == ""
+
+        # 6. Re-save stdio secret, then change command -> masked env secret discarded
+        r_stdio_rearm = client.put(
+            "/api/agent/mcp",
+            json=[
+                {
+                    "name": "local_tool",
+                    "transport": "stdio",
+                    "command": sys.executable,
+                    "args": ["-m", "server_b"],
+                    "env": {"API_TOKEN": stdio_env_secret},
+                }
+            ],
+        )
+        assert r_stdio_rearm.status_code == 200
+        r_cmd_change = client.put(
+            "/api/agent/mcp",
+            json=[{**r_stdio_rearm.json()[0], "command": "other-mcp-bin"}],
+        )
+        assert r_cmd_change.status_code == 200
+        assert r_cmd_change.json()[0]["env"]["API_TOKEN"] == ""
+        assert harness.mcp.list_servers()[0].env["API_TOKEN"] == ""
+
+
+@pytest.mark.anyio
+async def test_issue22_grep_blocks_hard_links_and_outside_symlinks(tmp_path: Path):
+    import os
+    from micro_harness.tools import execute_core_tool
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("TOKEN=supersecreto_fuera\n", encoding="utf-8")
+
+    normal = ws / "normal.txt"
+    normal.write_text("TOKEN=valor_normal\n", encoding="utf-8")
+
+    hard = ws / "notes.txt"
+    os.link(outside, hard)
+
+    sym_out = ws / "sym_out.txt"
+    try:
+        os.symlink(outside, sym_out)
+    except OSError:
+        sym_out = None
+
+    # Recursive grep across workspace skips hard link and outside symlink, keeping normal file
+    ok_dir, out_dir = await execute_core_tool(ws, "grep", {"pattern": "TOKEN"})
+    assert ok_dir is True
+    assert "valor_normal" in out_dir
+    assert "supersecreto_fuera" not in out_dir
+    assert "notes.txt" not in out_dir
+
+    # Direct grep on hard link is rejected just like read
+    ok_hard, out_hard = await execute_core_tool(ws, "grep", {"pattern": "TOKEN", "path": "notes.txt"})
+    assert ok_hard is False
+    assert "enlace duro" in out_hard.lower()
+    assert "supersecreto_fuera" not in out_hard
+
+    if sym_out is not None:
+        ok_sym, out_sym = await execute_core_tool(ws, "grep", {"pattern": "TOKEN", "path": "sym_out.txt"})
+        assert ok_sym is False
+        assert "supersecreto_fuera" not in out_sym
