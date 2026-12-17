@@ -389,6 +389,7 @@ export interface AppModeInfo {
   mode: 'omnillm' | 'microharness'
   name: string
   version: string
+  lan_token_enabled?: boolean
 }
 
 export type PermissionMode = 'strict' | 'balanced' | 'allow_all'

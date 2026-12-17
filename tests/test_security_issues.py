@@ -519,3 +519,44 @@ def test_issue23_mcp_target_change_discards_masked_secrets(tmp_path: Path):
         assert r_cmd_change.status_code == 200
         assert r_cmd_change.json()[0]["env"]["API_TOKEN"] == ""
         assert harness.mcp.list_servers()[0].env["API_TOKEN"] == ""
+
+
+@pytest.mark.anyio
+async def test_issue22_grep_blocks_hard_links_and_outside_symlinks(tmp_path: Path):
+    import os
+    from micro_harness.tools import execute_core_tool
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("TOKEN=supersecreto_fuera\n", encoding="utf-8")
+
+    normal = ws / "normal.txt"
+    normal.write_text("TOKEN=valor_normal\n", encoding="utf-8")
+
+    hard = ws / "notes.txt"
+    os.link(outside, hard)
+
+    sym_out = ws / "sym_out.txt"
+    try:
+        os.symlink(outside, sym_out)
+    except OSError:
+        sym_out = None
+
+    # Recursive grep across workspace skips hard link and outside symlink, keeping normal file
+    ok_dir, out_dir = await execute_core_tool(ws, "grep", {"pattern": "TOKEN"})
+    assert ok_dir is True
+    assert "valor_normal" in out_dir
+    assert "supersecreto_fuera" not in out_dir
+    assert "notes.txt" not in out_dir
+
+    # Direct grep on hard link is rejected just like read
+    ok_hard, out_hard = await execute_core_tool(ws, "grep", {"pattern": "TOKEN", "path": "notes.txt"})
+    assert ok_hard is False
+    assert "enlace duro" in out_hard.lower()
+    assert "supersecreto_fuera" not in out_hard
+
+    if sym_out is not None:
+        ok_sym, out_sym = await execute_core_tool(ws, "grep", {"pattern": "TOKEN", "path": "sym_out.txt"})
+        assert ok_sym is False
+        assert "supersecreto_fuera" not in out_sym

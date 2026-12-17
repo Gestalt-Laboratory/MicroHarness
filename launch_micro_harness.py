@@ -7,6 +7,7 @@ import os
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -17,7 +18,14 @@ from pathlib import Path
 
 import uvicorn
 
-from micro_harness.local_only import build_allowed_origins, is_loopback_host
+from micro_harness.local_only import (
+    build_allowed_origins,
+    get_lan_ipv4_addresses,
+    install_uvicorn_token_log_filter,
+    is_loopback_host,
+    print_lan_access_banner,
+    resolve_lan_tls_config,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
@@ -59,13 +67,19 @@ def find_free_port(host: str, preferred: int, strict: bool = False, max_tries: i
     return preferred
 
 
-def wait_for_server(url: str, timeout: float = 20.0, auth_token: str = "") -> bool:
+def wait_for_server(
+    url: str,
+    timeout: float = 20.0,
+    auth_token: str = "",
+    ssl_certfile: str = "",
+) -> bool:
     deadline = time.monotonic() + timeout
     headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+    ssl_ctx = ssl.create_default_context(cafile=ssl_certfile) if ssl_certfile else None
     while time.monotonic() < deadline:
         try:
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with urllib.request.urlopen(req, timeout=1.5, context=ssl_ctx) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -151,6 +165,9 @@ def main() -> None:
     parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
     parser.add_argument("--model", default="default")
     parser.add_argument("--api-key", default="")
+    parser.add_argument("--no-tls", action="store_true", help="Disable auto-TLS when binding beyond loopback")
+    parser.add_argument("--ssl-certfile", default="", help="Path to TLS certificate PEM file")
+    parser.add_argument("--ssl-keyfile", default="", help="Path to TLS private key PEM file")
     args = parser.parse_args()
 
     agent_dir = default_standalone_agent_dir()
@@ -160,28 +177,44 @@ def main() -> None:
         asyncio.run(run_interactive_cli(agent_dir, workspace, args.base_url, args.model, args.api_key))
         return
 
+    install_uvicorn_token_log_filter(env_vars=("MICROHARNESS_LAN_TOKEN", "OMNILLM_LAN_TOKEN"))
+
     probe_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
     port = find_free_port(probe_host, args.port, strict=args.strict_port)
-    url = f"http://{probe_host}:{port}/"
-    health_url = f"http://{probe_host}:{port}/api/app/mode"
-
-    extra_origins = [o for o in os.environ.get("MICROHARNESS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
-    origin_hosts = [*os.environ.get("MICROHARNESS_ALLOWED_HOSTS", "").split(","), args.host, probe_host, "127.0.0.1", "localhost", "::1"]
-    os.environ["MICROHARNESS_ALLOWED_ORIGINS"] = ",".join(
-        dict.fromkeys([*extra_origins, *build_allowed_origins(origin_hosts, port)])
-    )
 
     lan_token = os.environ.get("MICROHARNESS_LAN_TOKEN", "").strip()
+    allowed_hosts = [args.host]
+    tls_info = None
     if not is_loopback_host(args.host):
         if not lan_token:
             lan_token = secrets.token_urlsafe(32)
             os.environ["MICROHARNESS_LAN_TOKEN"] = lan_token
-        print(
-            f"[AVISO DE SEGURIDAD] MicroHarness escuchando fuera de loopback ({args.host}:{port}). "
-            f"Abre con token: http://{probe_host}:{port}/?token={lan_token}",
-            flush=True,
+        lan_ips = get_lan_ipv4_addresses()
+        allowed_hosts.extend(lan_ips)
+        tls_info = resolve_lan_tls_config(
+            agent_dir / "tls",
+            extra_hosts=[args.host, probe_host, *lan_ips],
+            no_tls=args.no_tls,
+            ssl_certfile=args.ssl_certfile,
+            ssl_keyfile=args.ssl_keyfile,
         )
-        url = f"http://{probe_host}:{port}/?token={lan_token}"
+
+    scheme = "https" if tls_info else "http"
+    url = f"{scheme}://{probe_host}:{port}/"
+    health_url = f"{scheme}://{probe_host}:{port}/api/app/mode"
+
+    origin_hosts = [
+        *os.environ.get("MICROHARNESS_ALLOWED_HOSTS", "").split(","),
+        *allowed_hosts,
+        probe_host,
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    ]
+    allowed_origins = build_allowed_origins(origin_hosts, port, schemes=(scheme,))
+
+    if not is_loopback_host(args.host):
+        print_lan_access_banner("MicroHarness", args.host, probe_host, port, lan_token, tls_info)
 
     app = build_standalone_app(
         agent_dir=agent_dir,
@@ -189,7 +222,8 @@ def main() -> None:
         base_url=args.base_url,
         model=args.model,
         api_key=args.api_key,
-        allowed_hosts=[args.host],
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
     )
 
     frozen = is_frozen()
@@ -199,6 +233,9 @@ def main() -> None:
         "log_level": "warning" if frozen else "info",
         "ws": "websockets",
     }
+    if tls_info:
+        uv_kwargs["ssl_certfile"] = str(tls_info[0])
+        uv_kwargs["ssl_keyfile"] = str(tls_info[1])
     if frozen:
         uv_kwargs["log_config"] = None
 
@@ -226,7 +263,12 @@ def main() -> None:
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()
 
-    if not wait_for_server(health_url, timeout=20.0, auth_token=lan_token):
+    if not wait_for_server(
+        health_url,
+        timeout=20.0,
+        auth_token=lan_token,
+        ssl_certfile=str(tls_info[0]) if tls_info else "",
+    ):
         server.should_exit = True
         raise SystemExit("MicroHarness failed to start in time.")
 
