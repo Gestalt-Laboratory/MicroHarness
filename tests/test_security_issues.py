@@ -398,6 +398,117 @@ def test_workflow_actions_pinned_and_no_clobber():
         assert re.match(r"^[^@]+@[0-9a-f]{40}$", ref), f"Action not pinned to 40-char SHA: {ref}"
 
 
+@pytest.mark.anyio
+async def test_issue24_source_git_pull_rejects_other_valid_keys_in_user_keyring(monkeypatch, tmp_path: Path):
+    import shutil
+    import subprocess
+
+    assert shutil.which("ssh-keygen") is not None
+
+    proj_key = tmp_path / "proj_ed25519"
+    other_key = tmp_path / "other_ed25519"
+    subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(proj_key)], check=True, capture_output=True)
+    subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(other_key)], check=True, capture_output=True)
+
+    proj_wire = base64.b64decode((tmp_path / "proj_ed25519.pub").read_text(encoding="utf-8").strip().split()[1])
+    ktype_len = int.from_bytes(proj_wire[:4], "big")
+    key_len = int.from_bytes(proj_wire[4 + ktype_len : 8 + ktype_len], "big")
+    proj_raw = proj_wire[8 + ktype_len : 8 + ktype_len + key_len]
+    proj_pub_b64 = base64.b64encode(proj_raw).decode("ascii")
+
+    # Configure a global user allowed_signers that trusts `other_key`
+    other_pub_line = (tmp_path / "other_ed25519.pub").read_text(encoding="utf-8").strip()
+    user_allowed = tmp_path / "user_allowed_signers"
+    user_allowed.write_text(f"other@example.com {other_pub_line}\n", encoding="utf-8")
+    user_gitconfig = tmp_path / "user_gitconfig"
+    user_gitconfig.write_text(
+        f"[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tallowedSignersFile = {user_allowed}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(user_gitconfig))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("OMNILLM_ALLOW_UNSIGNED_GIT_TAG", raising=False)
+
+    bare_repo = tmp_path / "upstream.git"
+    work_seed = tmp_path / "seed"
+    subprocess.run(["git", "init", "--bare", "--initial-branch=main", str(bare_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(bare_repo), str(work_seed)], check=True, capture_output=True)
+    for cfg_args in (
+        ["config", "user.name", "Seed"],
+        ["config", "user.email", "seed@example.com"],
+        ["checkout", "-b", "main"],
+    ):
+        subprocess.run(["git", *cfg_args], cwd=work_seed, check=True, capture_output=True)
+
+    (work_seed / "app.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.txt"], cwd=work_seed, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "v1"], cwd=work_seed, check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=work_seed, check=True, capture_output=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work_seed, text=True).strip()
+
+    local_repo = tmp_path / "local"
+    subprocess.run(["git", "clone", str(bare_repo), str(local_repo)], check=True, capture_output=True)
+
+    # Create v2.0.0 signed by `other_key` (trusted by user's global keyring, NOT the project key)
+    (work_seed / "app.txt").write_text("v2-other\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.txt"], cwd=work_seed, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "v2 other"], cwd=work_seed, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "gpg.format=ssh", "-c", f"user.signingkey={other_key}", "tag", "-s", "v2.0.0", "-m", "v2.0.0"],
+        cwd=work_seed,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "push", "origin", "tag", "v2.0.0"], cwd=work_seed, check=True, capture_output=True)
+
+    # Confirm plain `git verify-tag` would accept `other_key` via user keyring
+    subprocess.run(["git", "fetch", "--tags", "origin", "tag", "v2.0.0"], cwd=local_repo, check=True, capture_output=True)
+    plain_verify = subprocess.run(["git", "verify-tag", "v2.0.0"], cwd=local_repo, capture_output=True, text=True)
+    assert plain_verify.returncode == 0
+
+    mgr = UpdateManager(
+        app_name="MicroHarness",
+        current_version="1.0.4",
+        github_repo="cobraneeo/MicroHarness",
+        data_dir=tmp_path / "upd_data",
+        is_frozen_fn=lambda: False,
+        project_root=local_repo,
+        release_public_key_b64=proj_pub_b64,
+    )
+
+    # 1. Tag signed by `other_key` MUST be rejected and NOT merged
+    mgr._state.latest_version = "2.0.0"
+    st_other = await mgr._apply_source_git_pull()
+    assert st_other.status == "error"
+    assert "fijada" in st_other.error
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=local_repo, text=True).strip() == base_sha
+
+    # 2. Unsigned tag MUST be rejected and NOT merged
+    subprocess.run(["git", "tag", "v2.0.1", "-m", "unsigned"], cwd=work_seed, check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "tag", "v2.0.1"], cwd=work_seed, check=True, capture_output=True)
+    mgr._state.latest_version = "2.0.1"
+    st_unsigned = await mgr._apply_source_git_pull()
+    assert st_unsigned.status == "error"
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=local_repo, text=True).strip() == base_sha
+
+    # 3. Tag signed by the pinned `proj_key` MUST be accepted and merged
+    (work_seed / "app.txt").write_text("v3-official\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.txt"], cwd=work_seed, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "v3 official"], cwd=work_seed, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "gpg.format=ssh", "-c", f"user.signingkey={proj_key}", "tag", "-s", "v2.0.2", "-m", "v2.0.2"],
+        cwd=work_seed,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "push", "origin", "tag", "v2.0.2"], cwd=work_seed, check=True, capture_output=True)
+
+    mgr._state.latest_version = "2.0.2"
+    st_ok = await mgr._apply_source_git_pull()
+    assert st_ok.status == "ready_to_restart"
+    assert (local_repo / "app.txt").read_text(encoding="utf-8") == "v3-official\n"
+
+
 def test_issue20_removing_provider_deletes_secret_and_blocks_rebind_to_new_url(monkeypatch, tmp_path: Path):
     import micro_harness.providers as prov_mod
     from micro_harness.engine import _provider_secret_key
