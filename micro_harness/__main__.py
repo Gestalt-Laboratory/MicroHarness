@@ -17,7 +17,16 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from micro_harness.engine import AgentHarness, EndpointInfo
-from micro_harness.local_only import LocalOnlyMiddleware, is_loopback_host
+from micro_harness.local_only import (
+    MICROHARNESS_LAN_TOKEN_COOKIE,
+    LocalOnlyMiddleware,
+    build_allowed_origins,
+    get_lan_ipv4_addresses,
+    install_uvicorn_token_log_filter,
+    is_loopback_host,
+    print_lan_access_banner,
+    resolve_lan_tls_config,
+)
 from micro_harness.router import create_agent_router
 from micro_harness.updater import UpdateManager, create_updates_router
 from micro_harness.version import APP_NAME as MH_APP_NAME, APP_VERSION as MH_APP_VERSION, GITHUB_REPO as MH_GITHUB_REPO
@@ -58,6 +67,7 @@ def build_standalone_app(
     api_key: str = "",
     frontend_dist: Optional[Path] = None,
     allowed_hosts: Iterable[str] = (),
+    allowed_origins: Iterable[str] = (),
 ) -> FastAPI:
     harness = AgentHarness(agent_dir=agent_dir, default_workspace=workspace)
     ep = EndpointInfo(
@@ -92,14 +102,21 @@ def build_standalone_app(
         LocalOnlyMiddleware,
         extra_hosts=list(allowed_hosts),
         env_var="MICROHARNESS_ALLOWED_HOSTS",
+        allowed_origins=list(allowed_origins),
         origins_env_var="MICROHARNESS_ALLOWED_ORIGINS",
         auth_token_env_var="MICROHARNESS_LAN_TOKEN",
         lan_restricted_prefixes=("/api/agent/mcp", "/api/fs/browse"),
+        cookie_name=MICROHARNESS_LAN_TOKEN_COOKIE,
     )
 
     @app.get("/api/app/mode")
-    async def app_mode() -> dict[str, str]:
-        return {"mode": "microharness", "name": MH_APP_NAME, "version": MH_APP_VERSION}
+    async def app_mode() -> dict[str, Any]:
+        return {
+            "mode": "microharness",
+            "name": MH_APP_NAME,
+            "version": MH_APP_VERSION,
+            "lan_token_enabled": bool(os.environ.get("MICROHARNESS_LAN_TOKEN", "").strip()),
+        }
 
     @app.get("/api/fs/browse")
     async def fs_browse(
@@ -351,17 +368,55 @@ def main() -> None:
     parser.add_argument("--serve", action="store_true", help="Run standalone FastAPI + Web UI server instead of CLI")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--no-tls", action="store_true", help="Disable auto-TLS when binding beyond loopback")
+    parser.add_argument("--ssl-certfile", default="", help="Path to TLS certificate PEM file")
+    parser.add_argument("--ssl-keyfile", default="", help="Path to TLS private key PEM file")
     args = parser.parse_args()
 
     agent_dir = Path(args.agent_dir).expanduser() if args.agent_dir else default_standalone_agent_dir()
     workspace = Path(args.workspace).expanduser().resolve()
 
     if args.serve:
-        ensure_lan_token_for_host(args.host)
+        install_uvicorn_token_log_filter(env_vars=("MICROHARNESS_LAN_TOKEN", "OMNILLM_LAN_TOKEN"))
+        uv_kwargs: dict[str, Any] = {}
+        allowed_hosts = [args.host]
+        allowed_origins: list[str] = []
+        if not is_loopback_host(args.host):
+            lan_token = ensure_lan_token_for_host(args.host)
+            probe_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
+            lan_ips = get_lan_ipv4_addresses()
+            allowed_hosts.extend(lan_ips)
+            tls_info = resolve_lan_tls_config(
+                agent_dir / "tls",
+                extra_hosts=[args.host, probe_host, *lan_ips],
+                no_tls=args.no_tls,
+                ssl_certfile=args.ssl_certfile,
+                ssl_keyfile=args.ssl_keyfile,
+            )
+            scheme = "https" if tls_info else "http"
+            origin_hosts = [
+                *os.environ.get("MICROHARNESS_ALLOWED_HOSTS", "").split(","),
+                *allowed_hosts,
+                probe_host,
+                "127.0.0.1",
+                "localhost",
+                "::1",
+            ]
+            allowed_origins = build_allowed_origins(origin_hosts, args.port, schemes=(scheme,))
+            print_lan_access_banner("MicroHarness", args.host, probe_host, args.port, lan_token, tls_info)
+            if tls_info:
+                uv_kwargs["ssl_certfile"] = str(tls_info[0])
+                uv_kwargs["ssl_keyfile"] = str(tls_info[1])
         app = build_standalone_app(
-            agent_dir, workspace, args.base_url, args.model, args.api_key, allowed_hosts=[args.host]
+            agent_dir,
+            workspace,
+            args.base_url,
+            args.model,
+            args.api_key,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
         )
-        uvicorn.run(app, host=args.host, port=args.port)
+        uvicorn.run(app, host=args.host, port=args.port, **uv_kwargs)
     else:
         asyncio.run(run_interactive_cli(agent_dir, workspace, args.base_url, args.model, args.api_key))
 
