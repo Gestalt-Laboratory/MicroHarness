@@ -368,8 +368,13 @@ class StrictHarness:
         workspace: str,
         user_text: str,
         call_engine: Optional[EngineCaller],
+        server_context: str = "",
     ) -> TurnStart:
-        """Start a turn: a fresh cycle, the handoff, the request kind and the initial context."""
+        """Start a turn: a fresh cycle, the handoff, the request kind and the initial context.
+
+        ``server_context``: the project whose context OmniLLm's router adds to this turn itself (the team's single
+        context, spec/ecosistema.md §2). The harness then doesn't fetch it too: the context counts as loaded and the
+        model is told where it is."""
         sess = self._session(session_id, workspace)
         fresh = _Session(workspace=workspace, state=sess.state)
         sess.__dict__.update({k: v for k, v in fresh.__dict__.items() if k not in ("state", "call_seq")})
@@ -402,7 +407,10 @@ class StrictHarness:
             refused = await self._confidential_probe(sess, query, call_engine)
             if refused is not None:
                 lock(refused)
-        if (
+        if server_context and st.phase == "understand" and query and st.confidential_lock is None:
+            mark_context_loaded(st, [])
+            injected.append(kag.server_context_notice(server_context))
+        elif (
             call_engine is not None
             and self.cfg.inject_initial_context
             and st.phase == "understand"
@@ -523,6 +531,15 @@ class StrictHarness:
             "no_project": kag.no_project_of(raw),
             "confidential_omitted": kag.confidential_omitted_of(raw),
         }
+
+    def add_server_notes(self, session_id: str, note_ids: list[str]) -> None:
+        """The notes OmniLLm's router injected in this turn's request: delivered, so the plan may cite them."""
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            return
+        ids = [n for n in (normalize_citation_id(i) for i in note_ids) if n]
+        if ids:
+            mark_context_loaded(sess.state, ids)
 
     # ------------------------------------------------------------------ per step
 

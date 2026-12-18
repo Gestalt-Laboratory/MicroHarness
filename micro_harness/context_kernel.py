@@ -88,6 +88,11 @@ CONFIDENTIAL_HEADER = "X-OmniLLm-Confidencial"
 # The project a request is for, for OmniLLm's usage ledger (tokens and cost per project). Sent only to OmniLLm's
 # routers: a third-party API never learns a project's name.
 PROJECT_HEADER = "X-OmniLLm-Project"
+# The context mode of each request (spec/ecosistema.md §2): «Laxo» = `ligero`, «Estricto» = `estricto`. The router
+# injects the project's context with it (a project may fix it in the hub).
+CONTEXT_MODE_HEADER = "X-OmniLLm-Context"
+ROUTER_CONTEXT_TTL_S = 60.0
+_router_context: dict[str, tuple[float, frozenset[str]]] = {}
 # OmniLLm lets its router listen on another port: these name it (comma separated; `omnillm_router_ports` in the
 # settings too, which only this machine can change). 7870, its default, always counts.
 ROUTER_PORTS_ENV = "MICROHARNESS_OMNILLM_ROUTER_PORTS"
@@ -262,16 +267,62 @@ def with_confidential_header(endpoint: Any) -> Any:
     return dataclasses.replace(endpoint, extra_headers=headers)
 
 
-def with_project_header(endpoint: Any, project: str) -> Any:
-    """The endpoint with ``X-OmniLLm-Project: <project>`` when it is one of OmniLLm's routers (a copy; else, or with
-    no project, unchanged)."""
+def is_router_endpoint(base_url: str) -> bool:
+    return is_omnillm_router_endpoint(base_url) or is_remote_router_endpoint(base_url)
+
+
+def with_project_header(endpoint: Any, project: str, mode: str = "") -> Any:
+    """The endpoint with ``X-OmniLLm-Project: <project>`` (and ``X-OmniLLm-Context: <mode>``: ``ligero`` or
+    ``estricto``) when it is one of OmniLLm's routers (a copy; else, or with no project, unchanged)."""
     base_url = str(getattr(endpoint, "base_url", "") or "")
     clean = (project or "").strip()
-    if not clean or not (is_omnillm_router_endpoint(base_url) or is_remote_router_endpoint(base_url)):
+    if not clean or not is_router_endpoint(base_url):
         return endpoint
     headers = dict(getattr(endpoint, "extra_headers", None) or {})
     headers[PROJECT_HEADER] = clean
+    if mode in ("ligero", "estricto", "off"):
+        headers[CONTEXT_MODE_HEADER] = mode
     return dataclasses.replace(endpoint, extra_headers=headers)
+
+
+CONTEXT_NOTES_HEADER = "X-OmniLLm-Context-Notes"
+
+
+def server_context_notes(headers: Any) -> list[str]:
+    """The note ids OmniLLm's router says it injected in this answer (`X-OmniLLm-Context-Notes`), or []."""
+    try:
+        raw = str(headers.get(CONTEXT_NOTES_HEADER) or "")
+    except Exception:  # noqa: BLE001
+        return []
+    return [n.strip() for n in raw.split(",") if n.strip()][:200]
+
+
+async def router_injects_context(
+    endpoint: Any, project: str, *, transport: Optional[httpx.AsyncBaseTransport] = None
+) -> bool:
+    """Whether OmniLLm's router behind *endpoint* adds *project*'s context to the turns itself (its key's
+    ``context_projects``, from ``GET /v1/omnillm/client``, cached a minute): then the harness doesn't add it too.
+    Any doubt (not a router, no answer) is False: the harness keeps its own context."""
+    base_url = str(getattr(endpoint, "base_url", "") or "")
+    api_key = str(getattr(endpoint, "api_key", "") or "")
+    clean = (project or "").strip()
+    if not clean or not api_key or not is_router_endpoint(base_url):
+        return False
+    key = _verified_key(base_url, api_key)
+    hit = _router_context.get(key)
+    if hit is None or hit[0] < time.monotonic():
+        projects: frozenset[str] = frozenset()
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(3.0), transport=transport, follow_redirects=False) as http:
+                resp = await http.get(_client_url(base_url), headers={"Authorization": f"Bearer {api_key}"})
+            data = resp.json() if resp.status_code == 200 else {}
+            if isinstance(data, dict) and data.get("object") == "omnillm.client":
+                projects = frozenset(str(p) for p in data.get("context_projects") or [] if isinstance(p, str))
+        except (httpx.HTTPError, ValueError):
+            projects = frozenset()
+        hit = (time.monotonic() + ROUTER_CONTEXT_TTL_S, projects)
+        _router_context[key] = hit
+    return "*" in hit[1] or clean in hit[1]
 
 
 def is_verified_confidential_endpoint(endpoint: Any) -> bool:

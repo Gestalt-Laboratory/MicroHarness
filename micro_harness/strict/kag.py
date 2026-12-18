@@ -211,6 +211,15 @@ def no_project_change_notice(reason: str) -> str:
     )
 
 
+def server_context_notice(project: str) -> str:
+    """What the agent is told when OmniLLm's router adds the project's context to the turn (the team's single context)."""
+    return (
+        f"[Contexto del proyecto {project}] Lo añade el servidor (el router de OmniLLm) al principio de la petición del "
+        "usuario, con la etiqueta <contexto-del-proyecto>: es el mismo para todo el equipo. Úsalo y cita sus notas en el "
+        "plan como harías con el del motor; si necesitas más, consulta el motor con sus herramientas."
+    )
+
+
 def no_project_notice(reason: str, unavailable: bool) -> str:
     """What the agent is told when its workspace is no project: a query, and what the user can do about it."""
     if unavailable:

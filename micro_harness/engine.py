@@ -27,6 +27,8 @@ from micro_harness.context_kernel import (
     is_verified_confidential_session,
     with_confidential_header,
     with_project_header,
+    router_injects_context,
+    server_context_notes,
 )
 from micro_harness.mcp_client import MCPManager, mcp_confidential_refusal
 from micro_harness.permissions import (
@@ -970,6 +972,9 @@ class AgentHarness:
                     resp.status_code,
                     f"HTTP {resp.status_code} de Anthropic: {err_bytes.decode('utf-8', 'replace')}",
                 )
+            notes = server_context_notes(resp.headers)
+            if notes:
+                yield {"type": "_server_context_notes", "notes": notes}
 
             async for raw_line in resp.aiter_lines():
                 if abort_ev.is_set():
@@ -1102,6 +1107,9 @@ class AgentHarness:
                     resp.status_code,
                     f"HTTP {resp.status_code} del modelo: {err_bytes.decode('utf-8', 'replace')}",
                 )
+            notes = server_context_notes(resp.headers)
+            if notes:
+                yield {"type": "_server_context_notes", "notes": notes}
 
             ctype = resp.headers.get("content-type", "").lower()
             if "text/event-stream" not in ctype:
@@ -1249,7 +1257,11 @@ class AgentHarness:
             return
         ck_prefix = mcp_tool_prefix(cfg.ck_server_name or "context-kernel")
         ws = (workspace_override or session.workspace or cfg.workspace_dir or self.default_workspace).strip()
-        ep = with_project_header(ep, await self.session_project(session_id, ws))
+        project = await self.session_project(session_id, ws)
+        # The mode the router injects with: «Estricto» adds the requirements and the technical profile.
+        ep = with_project_header(ep, project, "estricto" if cfg.strict_mode else "ligero")
+        # The router adds this project's context itself (the team's single context): the strict mode doesn't too.
+        server_context = project if project and await router_injects_context(ep, project) else ""
         ws_path = Path(ws).expanduser()
         if not session.workspace:
             session.workspace = str(ws_path)
@@ -1337,7 +1349,7 @@ class AgentHarness:
             strict_text = strict.system_prompt(session_id, str(ws_path))
             if strict_text:
                 system_prompt = f"{system_prompt}\n\n{strict_text}"
-            start = await strict.begin_turn(session_id, str(ws_path), user_message, call_mcp)
+            start = await strict.begin_turn(session_id, str(ws_path), user_message, call_mcp, server_context=server_context)
             # The context precedes the user's request, as reference material: the request stays last.
             at = len(session.messages) - 1
             # Stamped with the request's time: they sit before it in the history.
@@ -1428,6 +1440,10 @@ class AgentHarness:
                             async for ev in stream_iter:
                                 if ev.get("type") == "_step_complete":
                                     step_res = ev
+                                elif ev.get("type") == "_server_context_notes":
+                                    # The notes OmniLLm's router injected: citable in the strict plan.
+                                    if strict is not None and server_context:
+                                        strict.add_server_notes(session_id, ev.get("notes") or [])
                                 else:
                                     yield ev
                             break
