@@ -124,6 +124,8 @@ def build_standalone_app(
         auth_token_env_var="MICROHARNESS_LAN_TOKEN",
         lan_restricted_prefixes=LAN_RESTRICTED_PREFIXES,
         cookie_name=MICROHARNESS_LAN_TOKEN_COOKIE,
+        # Set by a host that supervises MicroHarness (the Plataforma): only it may call this service.
+        internal_token_env_var="MICROHARNESS_INTERNAL_TOKEN",
     )
 
     @app.get("/api/app/mode")

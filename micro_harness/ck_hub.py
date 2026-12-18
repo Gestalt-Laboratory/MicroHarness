@@ -223,8 +223,11 @@ class HubService:
         timeout_s: float = 60.0,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         popen: Callable[..., Any] = subprocess.Popen,
+        token: Optional[str] = None,
     ) -> None:
         self.hub_url = hub_url.rstrip("/")
+        # `CK_HUB_TOKEN`: a hub started with it (the Plataforma's) answers only requests carrying it as a bearer token.
+        self.token = (os.environ.get("CK_HUB_TOKEN", "") if token is None else token).strip()
         self.repo_dir = repo_dir
         host = urlsplit(self.hub_url).hostname or ""
         self.autostart = autostart and is_loopback_host(host)
@@ -236,7 +239,8 @@ class HubService:
         self._lock = asyncio.Lock()
 
     def client(self, timeout: float = 120.0) -> httpx.AsyncClient:
-        return httpx.AsyncClient(base_url=self.hub_url, timeout=timeout, transport=self.transport)
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else None
+        return httpx.AsyncClient(base_url=self.hub_url, timeout=timeout, transport=self.transport, headers=headers)
 
     async def healthy(self) -> bool:
         try:
