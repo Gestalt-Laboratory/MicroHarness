@@ -724,6 +724,18 @@ class MCPManager:
         with self._lock:
             return [self._mask_server(s) for s in self._servers]
 
+    @staticmethod
+    def _target_changed(prev: Optional[MCPServerConfig], nxt: MCPServerConfig) -> bool:
+        """Return True when the server's destination or execution target changed."""
+        if prev is None:
+            return True
+        return (
+            prev.transport != nxt.transport
+            or (prev.command or "").strip() != (nxt.command or "").strip()
+            or [str(a) for a in (prev.args or [])] != [str(a) for a in (nxt.args or [])]
+            or (prev.url or "").strip() != (nxt.url or "").strip()
+        )
+
     def save_servers(self, servers: list[MCPServerConfig]) -> list[MCPServerConfig]:
         cleaned: list[MCPServerConfig] = []
         seen: set[str] = set()
@@ -736,15 +748,17 @@ class MCPManager:
                 seen.add(key)
                 prev = prev_by_name.get(key)
                 next_srv = srv.model_copy(update={"name": key}, deep=True)
+                target_changed = self._target_changed(prev, next_srv)
 
                 for section, new_map, prev_map in (
                     ("env", next_srv.env, prev.env if prev else {}),
                     ("header", next_srv.headers, prev.headers if prev else {}),
                 ):
                     resolved: dict[str, str] = {}
+                    clean_new_keys = {str(k).strip() for k in new_map.keys() if str(k).strip()}
                     # Delete secrets whose keys were removed
                     for old_k in prev_map.keys():
-                        if old_k not in new_map:
+                        if old_k not in clean_new_keys:
                             self._secrets.delete_secret(self._secret_key(key, section, old_k))
                     for item_k, item_v in new_map.items():
                         k_clean = str(item_k).strip()
@@ -756,8 +770,13 @@ class MCPManager:
                             self._secrets.delete_secret(skey)
                             resolved[k_clean] = ""
                         elif is_masked_or_empty(v_str):
-                            existing_val = prev_map.get(k_clean, "") or self._secrets.get_secret(skey)
-                            resolved[k_clean] = existing_val
+                            # Discard masked/empty secrets if server target changed so secrets cannot be redirected.
+                            if target_changed:
+                                self._secrets.delete_secret(skey)
+                                resolved[k_clean] = ""
+                            else:
+                                existing_val = prev_map.get(k_clean, "") or self._secrets.get_secret(skey)
+                                resolved[k_clean] = existing_val
                         else:
                             self._secrets.set_secret(skey, v_str)
                             resolved[k_clean] = v_str
@@ -766,6 +785,13 @@ class MCPManager:
                     else:
                         next_srv.headers = resolved
                 cleaned.append(next_srv)
+
+            # Delete stored secrets for servers removed from the configuration
+            for removed_name, removed_srv in prev_by_name.items():
+                if removed_name not in seen:
+                    for section, old_map in (("env", removed_srv.env), ("header", removed_srv.headers)):
+                        for old_k in old_map.keys():
+                            self._secrets.delete_secret(self._secret_key(removed_name, section, old_k))
 
             self._servers = cleaned
             self._write_scrubbed_servers(cleaned)

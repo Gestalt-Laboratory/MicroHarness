@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
@@ -313,6 +314,81 @@ class UpdateState(BaseModel):
     auto_install_updates: bool = False
     can_self_update: bool = False
     is_frozen: bool = False
+
+
+def _ed25519_b64_to_openssh_allowed_signer(
+    pubkey_b64: str,
+    principal: str = "release@omnillm",
+) -> tuple[str, str]:
+    """Convert a base64 32-byte Ed25519 public key into an OpenSSH allowed_signers entry and SHA256 fingerprint."""
+    raw = base64.b64decode((pubkey_b64 or "").strip(), validate=True)
+    if len(raw) != 32:
+        raise ValueError("La clave pública Ed25519 debe tener exactamente 32 bytes.")
+    key_type = b"ssh-ed25519"
+    wire = len(key_type).to_bytes(4, "big") + key_type + len(raw).to_bytes(4, "big") + raw
+    wire_b64 = base64.b64encode(wire).decode("ascii")
+    fp_b64 = base64.b64encode(hashlib.sha256(wire).digest()).decode("ascii").rstrip("=")
+    return f'{principal} namespaces="git" ssh-ed25519 {wire_b64}\n', f"SHA256:{fp_b64}"
+
+
+def verify_signed_git_tag(
+    project_root: Path,
+    tag: str,
+    release_public_key_b64: str,
+) -> tuple[bool, str]:
+    """Verify *tag* in *project_root* strictly against the pinned Ed25519 project key."""
+    principal = "release@omnillm"
+    try:
+        signer_line, expected_fp = _ed25519_b64_to_openssh_allowed_signer(
+            release_public_key_b64,
+            principal=principal,
+        )
+    except Exception as exc:
+        return False, f"Clave pública Ed25519 de release inválida: {exc}"
+
+    with tempfile.TemporaryDirectory(prefix="mh-git-verify-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        allowed_file = tmp_path / "allowed_signers"
+        allowed_file.write_text(signer_line, encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(allowed_file, 0o600)
+
+        gnupg_dir = tmp_path / "gnupg"
+        gnupg_dir.mkdir(mode=0o700, exist_ok=True)
+
+        env = os.environ.copy()
+        env["GNUPGHOME"] = str(gnupg_dir)
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
+
+        verify = subprocess.run(
+            [
+                "git",
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                f"gpg.ssh.allowedSignersFile={allowed_file}",
+                "verify-tag",
+                "--raw",
+                tag,
+            ],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+
+    combined = "\n".join(p for p in (verify.stdout or "", verify.stderr or "") if p).strip()
+    expected_prefix = f'Good "git" signature for {principal}'
+    if verify.returncode != 0 or expected_prefix not in combined or expected_fp not in combined:
+        return (
+            False,
+            f"La etiqueta {tag} no está firmada con la clave Ed25519 fijada del proyecto ({expected_fp}). {combined}".strip(),
+        )
+    return True, combined
 
 
 class UpdateManager:
@@ -719,22 +795,15 @@ class UpdateManager:
                     return fetch.returncode, "\n".join(p for p in out_parts if p).strip()
 
                 if require_signed_tag:
-                    verify = subprocess.run(
-                        ["git", "verify-tag", tag],
-                        cwd=str(self.project_root),
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
+                    ok_sig, verify_detail = verify_signed_git_tag(
+                        self.project_root,
+                        tag,
+                        self.release_public_key_b64,
                     )
-                    out_parts.extend([verify.stdout or "", verify.stderr or ""])
-                    if verify.returncode != 0:
-                        return (
-                            verify.returncode,
-                            (
-                                f"La etiqueta {tag} no tiene una firma GPG/SSH verificable en el llavero local de Git. "
-                                + "\n".join(p for p in out_parts if p)
-                            ).strip(),
-                        )
+                    if verify_detail:
+                        out_parts.append(verify_detail)
+                    if not ok_sig:
+                        return 1, "\n".join(p for p in out_parts if p).strip()
 
                 merge = subprocess.run(
                     ["git", "merge", "--ff-only", tag],

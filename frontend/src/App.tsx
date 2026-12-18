@@ -49,6 +49,7 @@ function initialView(): View {
 export function App() {
   const embedded = PARAMS.get('embedded') === '1'
   const [appVersion, setAppVersion] = useState('')
+  const [lanTokenEnabled, setLanTokenEnabled] = useState(false)
   const [serverState, setServerState] = useState<ServerState>(STANDALONE_SERVER_STATE)
   const [view, setView] = useState<View>(initialView)
   const [openSession, setOpenSession] = useState<{ id: string; nonce: number } | null>(null)
@@ -69,9 +70,20 @@ export function App() {
     if (embedded) return
     api
       .getAppMode()
-      .then((res) => setAppVersion(res.version || ''))
+      .then((res) => {
+        setAppVersion(res.version || '')
+        setLanTokenEnabled(Boolean(res.lan_token_enabled))
+      })
       .catch(() => {})
   }, [embedded])
+
+  const isLoopbackHostname = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(
+    window.location.hostname.toLowerCase(),
+  )
+  const showLanCleartextWarning =
+    !embedded &&
+    window.location.protocol === 'http:' &&
+    (lanTokenEnabled || !isLoopbackHostname)
 
   useEffect(() => {
     if (!embedded) return
@@ -148,6 +160,20 @@ export function App() {
           </div>
         </header>
         <UpdateBanner />
+        {showLanCleartextWarning && (
+          <div
+            role="alert"
+            style={{
+              background: 'rgba(245, 158, 11, 0.14)',
+              borderBottom: '1px solid rgba(245, 158, 11, 0.4)',
+              color: '#fbbf24',
+              padding: '8px 16px',
+              fontSize: 12.5,
+            }}
+          >
+            <strong>Aviso de seguridad (HTTP sin cifrar):</strong> El acceso LAN está activo sin TLS. El token de sesión y el tráfico viajan en texto claro por la red.
+          </div>
+        )}
         <main className="content-scroll">
           <div style={{ display: view === 'agent' ? 'block' : 'none' }}>
             <AgentPage serverState={STANDALONE_SERVER_STATE} standalone openSessionRequest={openSession}

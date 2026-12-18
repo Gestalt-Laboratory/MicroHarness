@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socket
 import sys
 from pathlib import Path
 from typing import Any
@@ -100,6 +101,10 @@ async def test_issue13_execute_action_rejects_forbidden_urls_and_redirect(monkey
 
     monkeypatch.setattr(mgr, "_ensure_browser", fake_ensure)
     monkeypatch.setattr(mgr, "_cdp", fake_cdp)
+    monkeypatch.setattr(
+        "micro_harness.browser.socket.getaddrinfo",
+        lambda host, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
 
     res_redir = await mgr.execute_action({"action": "open", "url": "https://example.com/redir"})
     assert res_redir.ok is False
@@ -320,6 +325,10 @@ async def test_issue16_browser_hardening_isolation_cdp_and_untrusted_markers(mon
     monkeypatch.setattr(mgr, "_ensure_browser", fake_ensure)
     monkeypatch.setattr(mgr, "_cdp", fake_cdp)
     monkeypatch.setattr(mgr, "_refresh_tabs", fake_refresh)
+    monkeypatch.setattr(
+        "micro_harness.browser.socket.getaddrinfo",
+        lambda host, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
 
     res_s1 = await mgr.execute_action({"action": "open", "url": "https://example.com"}, session_id="s1")
     res_s2 = await mgr.execute_action({"action": "snapshot"}, session_id="s2")
@@ -429,3 +438,170 @@ async def test_updater_version_filter_rejects_out_of_range_release(tmp_path: Pat
     st = await mgr.check_for_updates(force=True)
     assert st.update_available is False
     assert "fuera del rango" in st.message.lower()
+
+
+# ---------------------------------------------------------------------------
+# #25 — Per-session CDP websocket switching, isolated cookies, and DNS fail-closed
+# ---------------------------------------------------------------------------
+@pytest.mark.anyio
+async def test_issue25_sessions_navigate_in_isolated_targets_and_block_unresolvable_dns(
+    monkeypatch, tmp_path: Path
+):
+    mgr = NativeBrowserManager(tmp_path / "agent")
+
+    # Simulated CDP targets & browser contexts (startup tab t0 + per-session targets)
+    targets: dict[str, dict[str, Any]] = {
+        "t0": {
+            "ctx": "default",
+            "ws": "ws://127.0.0.1:9222/devtools/page/t0",
+            "url": "about:blank",
+            "title": "Shared",
+        }
+    }
+    cookies_by_ctx: dict[str, dict[str, str]] = {"default": {}}
+    nav_history: list[tuple[str, str]] = []
+    ctx_counter = 0
+    tgt_counter = 0
+    connected_target = "t0"
+
+    monkeypatch.setattr(
+        "micro_harness.browser.socket.getaddrinfo",
+        lambda host, *a, **k: (
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+            if host in ("alpha.example", "beta.example")
+            else (_ for _ in ()).throw(socket.gaierror(8, "nodename nor servname provided"))
+        ),
+    )
+
+    async def fake_ensure(headless: bool, custom_binary: str = "") -> None:
+        nonlocal connected_target
+        mgr.headless = headless
+        mgr._port = 9222
+        mgr._target_id = "t0"
+        mgr._ws_url = targets["t0"]["ws"]
+        mgr._ws = object()
+        connected_target = "t0"
+
+    async def fake_connect_ws(ws_url: str) -> None:
+        nonlocal connected_target
+        mgr._ws = object()
+        mgr._ws_url = ws_url
+        for tid, info in targets.items():
+            if info["ws"] == ws_url:
+                connected_target = tid
+                break
+
+    async def fake_refresh_tabs():
+        mgr._tab_ws_urls.clear()
+        out = []
+        for idx, (tid, info) in enumerate(targets.items()):
+            mgr._tab_ws_urls[tid] = info["ws"]
+            out.append(
+                {
+                    "index": idx,
+                    "id": tid,
+                    "title": info["title"],
+                    "url": info["url"],
+                    "active": tid == mgr._target_id,
+                }
+            )
+        mgr.tabs = out
+        return out
+
+    async def fake_cdp(method: str, params: dict[str, Any] | None = None, timeout: float = 20.0):
+        nonlocal ctx_counter, tgt_counter
+        p = params or {}
+        if method == "Target.createBrowserContext":
+            ctx_counter += 1
+            cid = f"ctx-{ctx_counter}"
+            cookies_by_ctx[cid] = {}
+            return {"browserContextId": cid}
+        if method == "Target.createTarget":
+            tgt_counter += 1
+            tid = f"tgt-{tgt_counter}"
+            cid = str(p.get("browserContextId") or "default")
+            targets[tid] = {
+                "ctx": cid,
+                "ws": f"ws://127.0.0.1:9222/devtools/page/{tid}",
+                "url": str(p.get("url") or "about:blank"),
+                "title": "",
+            }
+            return {"targetId": tid}
+        if method == "Page.navigate":
+            url = str(p.get("url") or "")
+            nav_history.append((connected_target, url))
+            targets[connected_target]["url"] = url
+            targets[connected_target]["title"] = f"Title for {url}"
+            return {}
+        if method == "Runtime.evaluate":
+            expr = str(p.get("expression") or "")
+            cur = targets[connected_target]
+            ctx = cur["ctx"]
+            if expr.startswith("set_cookie:"):
+                k, v = expr.split(":", 1)[1].split("=", 1)
+                cookies_by_ctx[ctx][k] = v
+                return {"result": {"value": f"{k}={v}"}}
+            if expr == "read_cookie":
+                return {"result": {"value": "; ".join(f"{k}={v}" for k, v in cookies_by_ctx[ctx].items())}}
+            if "MAX_ITEMS" in expr:
+                return {
+                    "result": {
+                        "value": {
+                            "url": cur["url"],
+                            "title": cur["title"],
+                            "scrollY": 0,
+                            "scrollHeight": 400,
+                            "viewportWidth": 1280,
+                            "viewportHeight": 800,
+                            "visibleText": f"Page {cur['url']}",
+                            "elements": [],
+                        }
+                    }
+                }
+            return {"result": {"value": "complete"}}
+        if method == "Page.captureScreenshot":
+            return {"data": base64.b64encode(FAKE_PNG).decode("ascii")}
+        return {}
+
+    monkeypatch.setattr(mgr, "_ensure_browser", fake_ensure)
+    monkeypatch.setattr(mgr, "_connect_ws", fake_connect_ws)
+    monkeypatch.setattr(mgr, "_refresh_tabs", fake_refresh_tabs)
+    monkeypatch.setattr(mgr, "_cdp", fake_cdp)
+
+    # Session A opens alpha.example and sets a cookie in its context
+    res_a = await mgr.execute_action({"action": "open", "url": "https://alpha.example/home"}, session_id="sess-A")
+    assert res_a.ok is True
+    assert "alpha.example" in res_a.output
+    await mgr.execute_action({"action": "eval", "script": "set_cookie:session=secretA"}, session_id="sess-A")
+
+    # Session B opens beta.example in its own target and must NOT see Session A's cookie
+    res_b = await mgr.execute_action({"action": "open", "url": "https://beta.example/dash"}, session_id="sess-B")
+    assert res_b.ok is True
+    assert "beta.example" in res_b.output
+    res_b_cookie = await mgr.execute_action({"action": "eval", "script": "read_cookie"}, session_id="sess-B")
+    assert res_b_cookie.ok is True
+    assert "secretA" not in res_b_cookie.output
+
+    # Each Page.navigate went to its own session target, never the shared startup tab t0
+    assert nav_history == [
+        ("tgt-1", "https://alpha.example/home"),
+        ("tgt-2", "https://beta.example/dash"),
+    ]
+    assert targets["t0"]["url"] == "about:blank"
+
+    # Snapshot in Session A switches back to tgt-1 and sees alpha.example + its own cookie
+    snap_a = await mgr.execute_action({"action": "snapshot"}, session_id="sess-A")
+    assert snap_a.ok is True
+    assert "alpha.example" in snap_a.output
+    assert "beta.example" not in snap_a.output
+    res_a_cookie = await mgr.execute_action({"action": "eval", "script": "read_cookie"}, session_id="sess-A")
+    assert "secretA" in res_a_cookie.output
+
+    # Unresolvable DNS host is blocked fail-closed and never navigated
+    with pytest.raises(ValueError):
+        validate_browser_url("https://unresolvable.invalid/", resolve_dns=True)
+    res_bad_dns = await mgr.execute_action(
+        {"action": "open", "url": "https://unresolvable.invalid/secret"}, session_id="sess-A"
+    )
+    assert res_bad_dns.ok is False
+    assert all("unresolvable.invalid" not in u for _, u in nav_history)

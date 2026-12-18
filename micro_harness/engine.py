@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import mimetypes
 import threading
@@ -56,6 +57,23 @@ def _cached_prompt_tokens(usage: dict[str, Any]) -> int:
     cached = details.get("cached_tokens") if isinstance(details, dict) else None
     # DeepSeek's own field.
     return int(cached or usage.get("prompt_cache_hit_tokens") or 0)
+
+
+def _normalize_url(url: str) -> str:
+    return (url or "").strip().rstrip("/")
+
+
+def _effective_provider_url(pid: str, base_url: str) -> str:
+    explicit = _normalize_url(base_url)
+    if explicit:
+        return explicit
+    pinfo = get_provider_info(pid)
+    return _normalize_url(pinfo.default_base_url if pinfo else "")
+
+
+def _provider_secret_key(pid: str, url: str) -> str:
+    norm_url = _normalize_url(url)
+    return f"provider:{pid}:{hashlib.sha256(norm_url.encode('utf-8')).hexdigest()[:16]}"
 
 
 class LLMHTTPError(RuntimeError):
@@ -276,16 +294,37 @@ class AgentHarness:
                 migrated = False
                 if not cfg.workspace_dir:
                     cfg.workspace_dir = self.default_workspace
+                override_url = _normalize_url(cfg.base_url_override)
+                override_key_name = _provider_secret_key("__override__", override_url)
                 if cfg.api_key_override and not is_masked_or_empty(cfg.api_key_override):
-                    self._secrets.set_secret("provider:__override__", cfg.api_key_override.strip())
+                    self._secrets.set_secret(override_key_name, cfg.api_key_override.strip())
+                    self._secrets.delete_secret("provider:__override__")
                     migrated = True
-                cfg.api_key_override = self._secrets.get_secret("provider:__override__")
+                secret_override = self._secrets.get_secret(override_key_name)
+                if not secret_override:
+                    legacy_override = self._secrets.get_secret("provider:__override__")
+                    if legacy_override:
+                        self._secrets.set_secret(override_key_name, legacy_override)
+                        self._secrets.delete_secret("provider:__override__")
+                        secret_override = legacy_override
+                cfg.api_key_override = secret_override
+
                 for pid, ucfg in cfg.provider_configs.items():
-                    key_name = f"provider:{pid}"
+                    eff_url = _effective_provider_url(pid, ucfg.base_url)
+                    key_name = _provider_secret_key(pid, eff_url)
+                    legacy_key = f"provider:{pid}"
                     if ucfg.api_key and not is_masked_or_empty(ucfg.api_key):
                         self._secrets.set_secret(key_name, ucfg.api_key.strip())
+                        self._secrets.delete_secret(legacy_key)
                         migrated = True
-                    ucfg.api_key = self._secrets.get_secret(key_name)
+                    secret_val = self._secrets.get_secret(key_name)
+                    if not secret_val:
+                        legacy_val = self._secrets.get_secret(legacy_key)
+                        if legacy_val:
+                            self._secrets.set_secret(key_name, legacy_val)
+                            self._secrets.delete_secret(legacy_key)
+                            secret_val = legacy_val
+                    ucfg.api_key = secret_val
                 if migrated:
                     self._write_scrubbed_config(cfg)
                 return cfg
@@ -324,41 +363,68 @@ class AgentHarness:
         next_cfg.max_steps = max(1, min(100, int(next_cfg.max_steps)))
         next_cfg.max_tokens = max(256, min(262144, int(next_cfg.max_tokens)))
         with self._lock:
-            prev_override_url = self._config.base_url_override.strip().rstrip("/")
-            next_override_url = next_cfg.base_url_override.strip().rstrip("/")
+            prev_override_url = _normalize_url(self._config.base_url_override)
+            next_override_url = _normalize_url(next_cfg.base_url_override)
+            prev_override_key = _provider_secret_key("__override__", prev_override_url)
+            next_override_key = _provider_secret_key("__override__", next_override_url)
             if next_cfg.api_key_override == CLEAR_SECRET_SENTINEL:
+                self._secrets.delete_secret(prev_override_key)
+                self._secrets.delete_secret(next_override_key)
                 self._secrets.delete_secret("provider:__override__")
                 next_cfg.api_key_override = ""
             elif is_masked_or_empty(next_cfg.api_key_override):
                 if next_override_url != prev_override_url:
+                    self._secrets.delete_secret(prev_override_key)
+                    self._secrets.delete_secret(next_override_key)
                     self._secrets.delete_secret("provider:__override__")
                     next_cfg.api_key_override = ""
                 else:
                     next_cfg.api_key_override = (
-                        self._config.api_key_override or self._secrets.get_secret("provider:__override__")
+                        self._config.api_key_override or self._secrets.get_secret(next_override_key)
                     )
             else:
+                if next_override_url != prev_override_url:
+                    self._secrets.delete_secret(prev_override_key)
+                self._secrets.delete_secret("provider:__override__")
                 next_cfg.api_key_override = next_cfg.api_key_override.strip()
-                self._secrets.set_secret("provider:__override__", next_cfg.api_key_override)
+                self._secrets.set_secret(next_override_key, next_cfg.api_key_override)
+
+            # Delete secrets of providers removed from provider_configs
+            for removed_pid, removed_ucfg in self._config.provider_configs.items():
+                if removed_pid not in next_cfg.provider_configs:
+                    removed_url = _effective_provider_url(removed_pid, removed_ucfg.base_url)
+                    self._secrets.delete_secret(_provider_secret_key(removed_pid, removed_url))
+                    self._secrets.delete_secret(f"provider:{removed_pid}")
 
             for pid, ucfg in next_cfg.provider_configs.items():
-                key_name = f"provider:{pid}"
                 prev_ucfg = self._config.provider_configs.get(pid)
-                prev_url = (prev_ucfg.base_url if prev_ucfg else "").strip().rstrip("/")
-                next_url = (ucfg.base_url or "").strip().rstrip("/")
+                prev_url = _effective_provider_url(pid, prev_ucfg.base_url) if prev_ucfg is not None else ""
+                next_url = _effective_provider_url(pid, ucfg.base_url)
+                prev_key_name = _provider_secret_key(pid, prev_url) if prev_ucfg is not None else ""
+                next_key_name = _provider_secret_key(pid, next_url)
+                legacy_key = f"provider:{pid}"
                 url_changed = bool(prev_ucfg is not None and next_url != prev_url)
                 if ucfg.api_key == CLEAR_SECRET_SENTINEL:
-                    self._secrets.delete_secret(key_name)
+                    if prev_key_name:
+                        self._secrets.delete_secret(prev_key_name)
+                    self._secrets.delete_secret(next_key_name)
+                    self._secrets.delete_secret(legacy_key)
                     ucfg.api_key = ""
                 elif is_masked_or_empty(ucfg.api_key):
-                    if url_changed:
-                        self._secrets.delete_secret(key_name)
+                    if prev_ucfg is None or url_changed:
+                        if prev_key_name:
+                            self._secrets.delete_secret(prev_key_name)
+                        self._secrets.delete_secret(next_key_name)
+                        self._secrets.delete_secret(legacy_key)
                         ucfg.api_key = ""
                     else:
-                        ucfg.api_key = (prev_ucfg.api_key if prev_ucfg else "") or self._secrets.get_secret(key_name)
+                        ucfg.api_key = prev_ucfg.api_key or self._secrets.get_secret(next_key_name)
                 else:
+                    if url_changed and prev_key_name:
+                        self._secrets.delete_secret(prev_key_name)
+                    self._secrets.delete_secret(legacy_key)
                     ucfg.api_key = ucfg.api_key.strip()
-                    self._secrets.set_secret(key_name, ucfg.api_key)
+                    self._secrets.set_secret(next_key_name, ucfg.api_key)
 
             self._config = next_cfg
             set_router_ports(next_cfg.omnillm_router_ports)
@@ -366,14 +432,34 @@ class AgentHarness:
             self._write_scrubbed_config(self._config)
             return self._config.model_copy(deep=True)
 
+    @staticmethod
+    def _matching_fallback_key(
+        resolved_url: str,
+        cfg: AgentConfig,
+        base_endpoint: EndpointInfo,
+    ) -> str:
+        """Return a fallback API key only from an entry whose URL matches *resolved_url*."""
+        if not resolved_url:
+            return ""
+        if _normalize_url(cfg.base_url_override) == resolved_url and cfg.api_key_override.strip():
+            return cfg.api_key_override.strip()
+        for other_pid, other_ucfg in cfg.provider_configs.items():
+            if _effective_provider_url(other_pid, other_ucfg.base_url) == resolved_url and other_ucfg.api_key.strip():
+                return other_ucfg.api_key.strip()
+        if _normalize_url(base_endpoint.base_url) == resolved_url and base_endpoint.api_key.strip():
+            return base_endpoint.api_key.strip()
+        return ""
+
     def resolve_endpoint(self, base_endpoint: EndpointInfo) -> EndpointInfo:
         cfg = self.get_config()
         # Legacy manual override still honored if user fills base_url_override directly
         if cfg.base_url_override.strip():
+            override_url = _normalize_url(cfg.base_url_override)
             return EndpointInfo(
-                base_url=cfg.base_url_override.strip().rstrip("/"),
+                base_url=override_url,
                 model=cfg.model_override.strip() or base_endpoint.model or "default",
-                api_key=cfg.api_key_override.strip() or base_endpoint.api_key,
+                api_key=cfg.api_key_override.strip()
+                or self._matching_fallback_key(override_url, cfg, base_endpoint),
                 engine="custom",
                 ready=True,
                 api_format=base_endpoint.api_format,
@@ -389,10 +475,12 @@ class AgentHarness:
         # When running inside OmniLLm and OmniLLm provider is selected with no custom URL override:
         if pid == "omnillm" and not ucfg.base_url.strip() and base_endpoint.engine != "standalone":
             if base_endpoint.ready and base_endpoint.base_url:
+                ep_url = _normalize_url(base_endpoint.base_url)
                 return EndpointInfo(
-                    base_url=base_endpoint.base_url.rstrip("/"),
+                    base_url=ep_url,
                     model=ucfg.model.strip() or cfg.model_override.strip() or base_endpoint.model or "default",
-                    api_key=ucfg.api_key.strip() or cfg.api_key_override.strip() or base_endpoint.api_key,
+                    api_key=ucfg.api_key.strip()
+                    or self._matching_fallback_key(ep_url, cfg, base_endpoint),
                     engine=base_endpoint.engine or "omnillm",
                     ready=True,
                     api_format="openai",
@@ -410,8 +498,10 @@ class AgentHarness:
             )
 
         # Standalone or explicit provider selection
-        resolved_url = (ucfg.base_url or (pinfo.default_base_url if pinfo else base_endpoint.base_url)).strip().rstrip("/")
-        resolved_key = (ucfg.api_key or cfg.api_key_override or base_endpoint.api_key or "").strip()
+        resolved_url = _normalize_url(ucfg.base_url or (pinfo.default_base_url if pinfo else base_endpoint.base_url))
+        resolved_key = (
+            ucfg.api_key.strip() or self._matching_fallback_key(resolved_url, cfg, base_endpoint)
+        )
         resolved_model = (ucfg.model or cfg.model_override or (pinfo.default_model if pinfo else "") or base_endpoint.model or "default").strip()
         resolved_format = ucfg.api_format or (pinfo.api_format if pinfo else base_endpoint.api_format)
         extra_headers = dict(pinfo.extra_headers) if pinfo else {}
