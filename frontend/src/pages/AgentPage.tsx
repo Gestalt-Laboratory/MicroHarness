@@ -34,6 +34,8 @@ import { api } from '../api'
 import { BrowserPanel } from '../components/BrowserPanel'
 import { FileBrowserModal } from '../components/FileBrowserModal'
 import { MarkdownView } from '../components/MarkdownView'
+import { InjectedMessage, StrictOptions, StrictPhaseBar, StrictState } from '../ck/StrictOptions'
+import { ChatContextBar } from '../ck/selectors'
 import {
   AIProviderInfo,
   AgentConfig,
@@ -60,6 +62,10 @@ interface AgentPageProps {
   standalone?: boolean
   embedded?: boolean
   updateBase?: string
+  /** Opens this session in the chat (e.g. one the Context Kernel page created on a project); `nonce` repeats it. */
+  openSessionRequest?: { id: string; nonce: number } | null
+  /** «Crear proyecto con esta carpeta» from the chat's Context Kernel selector. */
+  onCreateProject?: (path: string) => unknown
 }
 
 type AgentSubTab = 'chat' | 'providers' | 'prompts' | 'skills' | 'mcp' | 'options'
@@ -78,6 +84,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({
   standalone = false,
   embedded = false,
   updateBase = '/api/updates',
+  openSessionRequest = null,
+  onCreateProject,
 }) => {
   const [subTab, setSubTab] = useState<AgentSubTab>('chat')
   const [status, setStatus] = useState<AgentStatus | null>(null)
@@ -147,6 +155,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
   const [streaming, setStreaming] = useState(false)
   const [currentStepLabel, setCurrentStepLabel] = useState('')
   const [liveItems, setLiveItems] = useState<LiveStepItem[]>([])
+  const [strictState, setStrictState] = useState<StrictState | null>(null)
   const [turnStats, setTurnStats] = useState<{ ttft_ms: number; decode_tps: number; prompt_tokens: number; output_tokens: number } | null>(null)
   const [feedback, setFeedback] = useState('')
   const [browseWorkspaceOpen, setBrowseWorkspaceOpen] = useState(false)
@@ -325,7 +334,16 @@ export const AgentPage: React.FC<AgentPageProps> = ({
     const s = await api.agentGetSession(id)
     setActiveSession(s)
     setLiveItems([])
+    setStrictState(null)
   }
+
+  useEffect(() => {
+    if (!openSessionRequest) return
+    setSubTab('chat')
+    handleSelectSession(openSessionRequest.id).catch(() => {})
+    api.agentListSessions().then(setSessions).catch(() => {})
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openSessionRequest?.nonce])
 
   const handleDeleteSession = async (id: string) => {
     await api.agentDeleteSession(id)
@@ -557,6 +575,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({
             } else if (t === 'browser_update' && ev.state) {
               setBrowserState(ev.state as BrowserState)
               setBrowserPanelOpen(true)
+            } else if (t === 'strict_state') {
+              setStrictState(ev as unknown as StrictState)
             } else if (t === 'info') {
               setLiveItems((prev) => [...prev, { kind: 'info', text: ev.message || '' }])
             } else if (t === 'tool_call') {
@@ -902,6 +922,9 @@ export const AgentPage: React.FC<AgentPageProps> = ({
               ) : (
                 <>
                   {activeSession?.messages.map((m, idx) => {
+                    if (m.role === 'user' && m.injected) {
+                      return <InjectedMessage key={idx} content={m.content || ''} />
+                    }
                     if (m.role === 'user') {
                       return (
                         <div key={idx} className="msg-bubble user">
@@ -1207,6 +1230,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({
             )}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 }}>
+              {activeSession ? <ChatContextBar sessionId={activeSession.id} onCreateProject={onCreateProject} /> : null}
+              {config?.strict_mode ? <StrictPhaseBar state={strictState} /> : null}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, color: 'var(--text-muted)' }}>
                 <span className="mono">{currentStepLabel || `Workspace: ${activeSession?.workspace || config?.workspace_dir || '.'}`}</span>
                 {turnStats && (
@@ -2105,6 +2130,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({
             </div>
           </div>
         </div>
+
+        <StrictOptions config={config} onChange={setConfig} />
 
         <div className="card" style={{ marginTop: 14 }}>
           <div className="card-header">

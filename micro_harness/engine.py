@@ -16,6 +16,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from micro_harness.browser import BROWSER_TOOL_SCHEMA, NativeBrowserManager
+from micro_harness.context_kernel import is_verified_confidential_session
 from micro_harness.mcp_client import MCPManager
 from micro_harness.permissions import (
     PermissionDecision,
@@ -35,7 +36,17 @@ from micro_harness.secrets import (
 )
 from micro_harness.sessions import AgentSession, SessionStore
 from micro_harness.skills import SKILL_TOOL_SCHEMA, SkillStore, execute_skill_tool
+from micro_harness.strict.service import StrictConfig, StrictHarness
+from micro_harness.strict.verification import VerificationCheck
 from micro_harness.tools import CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
+
+
+def _cached_prompt_tokens(usage: dict[str, Any]) -> int:
+    """Prompt tokens served from the provider's cache, as OpenAI-compatible APIs report them (0 if unknown)."""
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    # DeepSeek's own field.
+    return int(cached or usage.get("prompt_cache_hit_tokens") or 0)
 
 
 class LLMHTTPError(RuntimeError):
@@ -89,6 +100,31 @@ class AgentConfig(BaseModel):
         default_factory=lambda: {"bash": "ask", "write": "ask", "edit": "ask"}
     )
     trusted_workspaces: list[str] = Field(default_factory=list)
+    # Strict governed mode (Context Kernel): phases, context gate, technical profile, requirements, budget and audit.
+    strict_mode: bool = False
+    # «auto» classifies each turn as a read-only query or a change (`/consulta`, `/cambio` prefixes).
+    strict_turn_mode: Literal["auto", "consulta", "cambio"] = "auto"
+    # Extra verification checks: [{"name", "command", "args", "cwd", "timeout_ms"}]; ck-standards.yml adds its own.
+    strict_checks: list[dict[str, Any]] = Field(default_factory=list)
+    # Trusted maximum scope a plan may edit (empty: the plan decides).
+    strict_allowed_scope: list[str] = Field(default_factory=list)
+    # False runs the strict cycle without the Context Kernel engine: no initial context and plans without cited notes,
+    # while verification, scope, profile, budget and audit still apply. True (default) needs the engine's MCP server.
+    strict_require_context: bool = True
+    # Strict audit log (relative to the workspace or absolute; empty: `.context-kernel/audit.jsonl`).
+    strict_audit_log: str = ""
+    # Strict budget overrides (0: the defaults): context cap in tokens and tool-output truncation in characters.
+    strict_max_session_tokens: int = 0
+    strict_max_tool_output_chars: int = 0
+    # Name of the Context Kernel MCP server in mcp_servers.json.
+    ck_server_name: str = "context-kernel"
+    # NDA session: only honoured with a loopback model endpoint (see context_kernel.is_verified_confidential_session).
+    ck_confidential: bool = False
+    # Context Kernel hub (the «Context Kernel» page): its API URL, whether to start `ck-hub serve` when nothing
+    # answers there, and the Context Kernel checkout to start it from (also CK_REPO_DIR).
+    ck_hub_url: str = "http://127.0.0.1:8765"
+    ck_hub_autostart: bool = True
+    ck_repo_dir: str = ""
 
 
 class AgentHarness:
@@ -122,6 +158,59 @@ class AgentHarness:
         self._pending_approvals: dict[str, asyncio.Future[str]] = {}
         self._pending_approval_meta: dict[str, dict[str, Any]] = {}
         self._session_allowed_tools: dict[str, set[str]] = {}
+        self._strict: Optional[StrictHarness] = None
+        self._strict_key: Optional[str] = None
+
+    def strict_for(self, cfg: AgentConfig, endpoint_base_url: str) -> StrictHarness:
+        """The strict-mode service for the current settings (rebuilt, with fresh state, when they change)."""
+        confidential = is_verified_confidential_session(cfg.ck_confidential, endpoint_base_url)
+        key = json.dumps(
+            [
+                cfg.strict_turn_mode,
+                cfg.strict_checks,
+                cfg.strict_allowed_scope,
+                cfg.ck_server_name,
+                confidential,
+                cfg.strict_require_context,
+                cfg.strict_audit_log,
+                cfg.strict_max_session_tokens,
+                cfg.strict_max_tool_output_chars,
+            ],
+            sort_keys=True,
+            default=str,
+        )
+        if self._strict is None or self._strict_key != key:
+            checks = [
+                VerificationCheck(
+                    name=str(c.get("name") or c.get("command") or "check"),
+                    command=str(c.get("command") or ""),
+                    args=[str(a) for a in c.get("args") or []],
+                    cwd=c.get("cwd") or None,
+                    timeout_ms=int(c["timeout_ms"]) if c.get("timeout_ms") else None,
+                )
+                for c in cfg.strict_checks
+                if isinstance(c, dict) and c.get("command")
+            ]
+            strict_cfg = StrictConfig(
+                turn_mode=cfg.strict_turn_mode,
+                checks=checks,
+                allowed_scope_files=list(cfg.strict_allowed_scope),
+                context_server=cfg.ck_server_name or "context-kernel",
+                require_context=cfg.strict_require_context,
+            )
+            if not cfg.strict_require_context:
+                # No engine: nothing to inject at the turn's start nor to fill in engine calls.
+                strict_cfg.inject_initial_context = False
+                strict_cfg.workspace_argument = False
+            if cfg.strict_audit_log.strip():
+                strict_cfg.audit_log = cfg.strict_audit_log.strip()
+            if cfg.strict_max_session_tokens > 0:
+                strict_cfg.max_session_tokens = int(cfg.strict_max_session_tokens)
+            if cfg.strict_max_tool_output_chars > 0:
+                strict_cfg.max_tool_output_chars = int(cfg.strict_max_tool_output_chars)
+            self._strict = StrictHarness(strict_cfg, confidential=confidential)
+            self._strict_key = key
+        return self._strict
 
     def _write_scrubbed_config(self, cfg: AgentConfig) -> None:
         scrubbed = cfg.model_copy(deep=True)
@@ -166,6 +255,14 @@ class AgentHarness:
     def get_config(self) -> AgentConfig:
         with self._lock:
             return self._config.model_copy(deep=True)
+
+    def use_config(self, cfg: AgentConfig) -> None:
+        """Use these settings in this process only: nothing is written to config.json or the credential store.
+
+        For one-off runs (the headless mode) that must not change the user's saved settings or keep a key.
+        """
+        with self._lock:
+            self._config = cfg.model_copy(deep=True)
 
     def get_config_masked(self) -> AgentConfig:
         with self._lock:
@@ -709,6 +806,7 @@ class AgentHarness:
         tool_acc: dict[int, dict[str, Any]] = {}
         usage_prompt = 0
         usage_output = 0
+        usage_cached = 0
         chunk_count = 0
 
         async with client.stream("POST", url, json=payload, headers=headers) as resp:
@@ -736,6 +834,7 @@ class AgentHarness:
                 if ev_type == "message_start":
                     u = (ev.get("message") or {}).get("usage") or {}
                     usage_prompt = int(u.get("input_tokens") or usage_prompt or 0)
+                    usage_cached = int(u.get("cache_read_input_tokens") or usage_cached or 0)
                 elif ev_type == "message_delta":
                     u = ev.get("usage") or {}
                     usage_output = int(u.get("output_tokens") or usage_output or 0)
@@ -809,6 +908,7 @@ class AgentHarness:
             "tool_calls": assembled_tools,
             "prompt_tokens": usage_prompt,
             "output_tokens": final_out,
+            "cache_read_tokens": usage_cached,
             "ttft_ms": ttft_ms,
             "decode_tps": final_tps,
         }
@@ -838,6 +938,7 @@ class AgentHarness:
         tool_acc: dict[int, dict[str, Any]] = {}
         usage_prompt = 0
         usage_output = 0
+        usage_cached = 0
         chunk_count = 0
 
         async with client.stream("POST", url, json=payload, headers=headers) as resp:
@@ -866,6 +967,7 @@ class AgentHarness:
                     "tool_calls": msg.get("tool_calls") or [],
                     "prompt_tokens": int(u.get("prompt_tokens") or 0),
                     "output_tokens": int(u.get("completion_tokens") or 0),
+                    "cache_read_tokens": _cached_prompt_tokens(u),
                     "ttft_ms": (time.perf_counter() - t0) * 1000.0,
                     "decode_tps": 0.0,
                 }
@@ -888,6 +990,7 @@ class AgentHarness:
                     u = parsed["usage"]
                     usage_prompt = int(u.get("prompt_tokens") or usage_prompt or 0)
                     usage_output = int(u.get("completion_tokens") or usage_output or 0)
+                    usage_cached = _cached_prompt_tokens(u) or usage_cached
 
                 choices = parsed.get("choices") or []
                 if not choices:
@@ -957,6 +1060,7 @@ class AgentHarness:
             "tool_calls": assembled_tools,
             "prompt_tokens": usage_prompt,
             "output_tokens": final_out,
+            "cache_read_tokens": usage_cached,
             "ttft_ms": ttft_ms,
             "decode_tps": final_tps,
         }
@@ -994,6 +1098,21 @@ class AgentHarness:
         self.sessions.save_session(session)
 
         tools, mcp_warnings = await self.collect_tools()
+        strict: Optional[StrictHarness] = None
+        if cfg.strict_mode:
+            strict = self.strict_for(cfg, ep.base_url)
+            tool_names = {str((t.get("function") or {}).get("name") or "") for t in tools if isinstance(t, dict)}
+            if strict.cfg.require_context and strict.cfg.context_tool not in tool_names:
+                yield {
+                    "type": "error",
+                    "error": (
+                        "El modo estricto necesita el motor de Context Kernel: añade el servidor MCP "
+                        f"«{strict.cfg.context_server}» en la configuración MCP, desactiva el modo estricto o usa el "
+                        "ciclo estricto sin motor (strict_require_context)."
+                    ),
+                }
+                return
+            tools = [*tools, *strict.tool_schemas()]
         trust_info = self.get_workspace_trust(str(ws_path))
         skills_catalog = (
             self.skills.render_catalog(ws_path, include_workspace=bool(trust_info["trusted"]))
@@ -1010,6 +1129,17 @@ class AgentHarness:
             skills_catalog=skills_catalog,
             include_project_instructions=bool(trust_info["trusted"]),
         )
+        if strict is not None:
+            strict_text = strict.system_prompt(session_id, str(ws_path))
+            if strict_text:
+                system_prompt = f"{system_prompt}\n\n{strict_text}"
+            start = await strict.begin_turn(session_id, str(ws_path), user_message, self.mcp.call_tool)
+            # The context precedes the user's request, as reference material: the request stays last.
+            at = len(session.messages) - 1
+            session.messages[at:at] = strict.render_injected(start.injected)
+            self.sessions.save_session(session)
+            for ev in start.events:
+                yield ev
         yield {
             "type": "system_prompt",
             "content": system_prompt,
@@ -1022,6 +1152,8 @@ class AgentHarness:
         self._abort_events[session_id] = abort_ev
         total_prompt = 0
         total_output = 0
+        total_cached = 0
+        last_prompt_tokens = 0
         last_ttft = 0.0
         last_tps = 0.0
         multimodal_supported = True
@@ -1038,6 +1170,16 @@ class AgentHarness:
                     if abort_ev.is_set():
                         yield {"type": "error", "error": "Ejecución detenida por el usuario."}
                         break
+
+                    if strict is not None:
+                        action, notice = strict.before_step(session_id, step, last_prompt_tokens)
+                        if action == "stop":
+                            yield {"type": "error", "error": "Presupuesto del modo estricto agotado en este turno."}
+                            break
+                        if notice:
+                            session.messages.extend(strict.render_injected([notice]))
+                            self.sessions.save_session(session)
+                            yield {"type": "info", "message": notice}
 
                     yield {"type": "step_start", "step": step, "max_steps": cfg.max_steps}
 
@@ -1094,8 +1236,10 @@ class AgentHarness:
                                 continue
                             raise
 
+                    last_prompt_tokens = int(step_res.get("prompt_tokens") or last_prompt_tokens)
                     total_prompt += int(step_res.get("prompt_tokens") or 0)
                     total_output += int(step_res.get("output_tokens") or 0)
+                    total_cached += int(step_res.get("cache_read_tokens") or 0)
                     last_ttft = float(step_res.get("ttft_ms") or last_ttft)
                     last_tps = float(step_res.get("decode_tps") or last_tps)
 
@@ -1103,6 +1247,7 @@ class AgentHarness:
                         "type": "usage",
                         "prompt_tokens": total_prompt,
                         "output_tokens": total_output,
+                        "cache_read_tokens": total_cached,
                         "ttft_ms": round(last_ttft, 1),
                         "decode_tps": round(last_tps, 2),
                     }
@@ -1125,6 +1270,13 @@ class AgentHarness:
                         break
 
                     if not tool_calls:
+                        # The stop gate keeps an unfinished change open a bounded number of times.
+                        steer = strict.on_stop(session_id) if strict is not None else None
+                        if steer:
+                            session.messages.extend(strict.render_injected([steer]))  # type: ignore[union-attr]
+                            self.sessions.save_session(session)
+                            yield {"type": "info", "message": steer}
+                            continue
                         break
 
                     for tc in tool_calls:
@@ -1139,6 +1291,10 @@ class AgentHarness:
                         except json.JSONDecodeError:
                             parsed_args = {}
 
+                        strict_denial: Optional[str] = None
+                        if strict is not None and fn_name in offered_tools:
+                            parsed_args, strict_denial = strict.prepare_call(session_id, fn_name, parsed_args, tc_id)
+
                         yield {
                             "type": "tool_call",
                             "id": tc_id,
@@ -1152,6 +1308,17 @@ class AgentHarness:
                             screenshot_url = ""
                             ok = False
                             output = f"Herramienta no disponible en este turno: {fn_name}"
+                        elif strict_denial is not None:
+                            tool_images = []
+                            screenshot_url = ""
+                            ok = False
+                            output = strict_denial
+                        elif strict is not None and strict.is_phase_tool(fn_name):
+                            tool_images = []
+                            screenshot_url = ""
+                            ok, output = await strict.execute_phase_tool(
+                                session_id, fn_name, parsed_args, tc_id, abort_ev
+                            )
                         else:
                             mcp_target = self.mcp.resolve_tool_target(fn_name)
                             browser_cur_origin = self.browser.get_session_origin(session_id) if fn_name == "browser" else ""
@@ -1328,6 +1495,9 @@ class AgentHarness:
                             else:
                                 ok, output = await self.mcp.call_tool(fn_name, parsed_args)
 
+                        if strict is not None and fn_name in offered_tools:
+                            output = strict.after_call(session_id, fn_name, parsed_args, tc_id, ok, output)
+
                         tr_event: dict[str, Any] = {
                             "type": "tool_result",
                             "tool_call_id": tc_id,
@@ -1335,6 +1505,9 @@ class AgentHarness:
                             "ok": ok,
                             "output": output,
                         }
+                        if strict_denial is not None:
+                            # The strict gate or the technical profile refused the call (it never ran).
+                            tr_event["blocked"] = True
                         if screenshot_url:
                             tr_event["screenshot_url"] = screenshot_url
                         if tool_images:
@@ -1354,6 +1527,8 @@ class AgentHarness:
                             tool_rec["images"] = tool_images
                         session.messages.append(tool_rec)
                         self.sessions.save_session(session)
+                        if strict is not None:
+                            yield strict.state_event(session_id)
 
                         if abort_ev.is_set():
                             break
@@ -1374,10 +1549,72 @@ class AgentHarness:
             "stats": {
                 "prompt_tokens": total_prompt,
                 "output_tokens": total_output,
+                "cache_read_tokens": total_cached,
                 "ttft_ms": round(last_ttft, 1),
                 "decode_tps": round(last_tps, 2),
             },
         }
+
+    async def complete_text(
+        self,
+        ep: EndpointInfo,
+        system: str,
+        user: str,
+        max_tokens: int = 4096,
+        temperature: float = 0.2,
+        timeout: float = 120.0,
+    ) -> str:
+        """One non-streaming completion on an already resolved endpoint (compaction, spec drafts)."""
+        base = ep.base_url.rstrip("/")
+        if ep.api_format == "anthropic":
+            url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": ep.api_key,
+                "anthropic-version": "2023-06-01",
+                **(ep.extra_headers or {}),
+            }
+            payload = {
+                "model": ep.model,
+                "system": system,
+                "messages": [{"role": "user", "content": user}],
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.post(url, json=payload, headers=headers)
+                r.raise_for_status()
+                data = r.json()
+            blocks = data.get("content") or []
+            summary = "\n".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        else:
+            payload = {
+                "model": ep.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "stream": False,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            headers = {"Content-Type": "application/json", **(ep.extra_headers or {})}
+            if ep.api_key:
+                headers["Authorization"] = f"Bearer {ep.api_key}"
+
+            url = (
+                base
+                if base.endswith("/chat/completions")
+                else (f"{base}/chat/completions" if (base.endswith("/v1") or base.endswith("/openai") or base.endswith("/inference")) else f"{base}/v1/chat/completions")
+            )
+
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.post(url, json=payload, headers=headers)
+                r.raise_for_status()
+                data = r.json()
+
+            summary = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+        return summary
 
     async def compact_session(self, session_id: str, endpoint_info: EndpointInfo) -> AgentSession:
         session = self.sessions.get_session(session_id)
@@ -1399,55 +1636,7 @@ class AgentHarness:
                 content = content[:4000] + "\n... [truncado]"
             transcript_lines.append(f"[{role}]\n{content}")
 
-        base = ep.base_url.rstrip("/")
-        if ep.api_format == "anthropic":
-            url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
-            headers = {
-                "Content-Type": "application/json",
-                "x-api-key": ep.api_key,
-                "anthropic-version": "2023-06-01",
-                **(ep.extra_headers or {}),
-            }
-            payload = {
-                "model": ep.model,
-                "system": compact_prompt,
-                "messages": [{"role": "user", "content": "\n\n".join(transcript_lines)}],
-                "max_tokens": 4096,
-                "temperature": 0.2,
-            }
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                r = await client.post(url, json=payload, headers=headers)
-                r.raise_for_status()
-                data = r.json()
-            blocks = data.get("content") or []
-            summary = "\n".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
-        else:
-            payload = {
-                "model": ep.model,
-                "messages": [
-                    {"role": "system", "content": compact_prompt},
-                    {"role": "user", "content": "\n\n".join(transcript_lines)},
-                ],
-                "stream": False,
-                "temperature": 0.2,
-                "max_tokens": 4096,
-            }
-            headers = {"Content-Type": "application/json", **(ep.extra_headers or {})}
-            if ep.api_key:
-                headers["Authorization"] = f"Bearer {ep.api_key}"
-
-            url = (
-                base
-                if base.endswith("/chat/completions")
-                else (f"{base}/chat/completions" if (base.endswith("/v1") or base.endswith("/openai") or base.endswith("/inference")) else f"{base}/v1/chat/completions")
-            )
-
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                r = await client.post(url, json=payload, headers=headers)
-                r.raise_for_status()
-                data = r.json()
-
-            summary = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+        summary = await self.complete_text(ep, compact_prompt, "\n\n".join(transcript_lines))
         if not summary.strip():
             raise RuntimeError("El modelo devolvió un resumen vacío al compactar.")
 

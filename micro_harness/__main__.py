@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from micro_harness.ck_hub import create_context_kernel_router
 from micro_harness.engine import AgentHarness, EndpointInfo
 from micro_harness.local_only import LocalOnlyMiddleware, is_loopback_host
 from micro_harness.router import create_agent_router
@@ -76,12 +77,15 @@ def build_standalone_app(
         project_root=Path(__file__).resolve().parents[1],
     )
 
+    ck_router, ck_hub = create_context_kernel_router(harness, lambda: ep)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         updater.startup_check_and_maybe_update()
         try:
             yield
         finally:
+            ck_hub.stop()
             await harness.close()
             await updater.stop()
 
@@ -94,7 +98,7 @@ def build_standalone_app(
         env_var="MICROHARNESS_ALLOWED_HOSTS",
         origins_env_var="MICROHARNESS_ALLOWED_ORIGINS",
         auth_token_env_var="MICROHARNESS_LAN_TOKEN",
-        lan_restricted_prefixes=("/api/agent/mcp", "/api/fs/browse"),
+        lan_restricted_prefixes=("/api/agent/mcp", "/api/fs/browse", "/api/ck/specs-draft"),
     )
 
     @app.get("/api/app/mode")
@@ -192,6 +196,7 @@ def build_standalone_app(
         return await asyncio.to_thread(_browse)
 
     app.include_router(create_agent_router(harness, lambda: ep), prefix="/api/agent")
+    app.include_router(ck_router, prefix="/api/ck")
     app.include_router(create_updates_router(updater), prefix="/api/updates")
     app.state.harness = harness
     app.state.updater = updater
@@ -342,6 +347,11 @@ def ensure_lan_token_for_host(host: str) -> str:
 
 
 def main() -> None:
+    if "--headless" in sys.argv[1:]:
+        # One turn without UI, JSON lines on stdout (micro_harness/headless.py; `--headless --help` lists its options).
+        from micro_harness.headless import main as headless_main
+
+        sys.exit(headless_main(sys.argv[1:]))
     parser = argparse.ArgumentParser(description="MicroHarness — Standalone Agentic Harness")
     parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1", help="OpenAI-compatible /v1 endpoint")
     parser.add_argument("--model", default="default", help="Model ID")
@@ -349,6 +359,7 @@ def main() -> None:
     parser.add_argument("--workspace", default=".", help="Working directory")
     parser.add_argument("--agent-dir", default="", help="Directory for prompts, MCP config & JSONL sessions")
     parser.add_argument("--serve", action="store_true", help="Run standalone FastAPI + Web UI server instead of CLI")
+    parser.add_argument("--headless", action="store_true", help="One turn without UI, JSON lines on stdout (see --headless --help)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     args = parser.parse_args()

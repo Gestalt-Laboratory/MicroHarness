@@ -467,6 +467,16 @@ export interface AgentConfig {
   allowed_paths?: string[]
   tool_approvals?: Record<string, 'ask' | 'allow'>
   trusted_workspaces?: string[]
+  // Context Kernel and strict mode (micro_harness/engine.py AgentConfig).
+  strict_mode?: boolean
+  strict_turn_mode?: 'auto' | 'consulta' | 'cambio'
+  strict_checks?: Array<Record<string, unknown>>
+  strict_allowed_scope?: string[]
+  ck_server_name?: string
+  ck_confidential?: boolean
+  ck_hub_url?: string
+  ck_hub_autostart?: boolean
+  ck_repo_dir?: string
 }
 
 export interface WorkspaceTrustInfo {
@@ -542,6 +552,8 @@ export interface AgentSession {
   messages: Array<{
     role: 'user' | 'assistant' | 'tool'
     content?: string
+    /** Set on context the strict mode injected (not typed by the person). */
+    injected?: string
     reasoning?: string
     images?: UploadedImage[]
     screenshot_url?: string

@@ -56,7 +56,15 @@ python -m micro_harness --workspace /tu/proyecto --base-url http://127.0.0.1:808
 
 # Servidor FastAPI + UI web en puerto 8787
 python -m micro_harness --serve --port 8787
+
+# Sin interfaz: un turno, sus eventos como líneas JSON y una línea final `summary` (código de salida 1 si hubo error)
+python -m micro_harness --headless --json --workspace /tu/proyecto --base-url http://127.0.0.1:8080/v1 \
+  --model <id> [--api-key-env VAR] [--mcp-config servidores.json] [--strict [--no-context-engine]] "<petición>"
 ```
+
+El modo sin interfaz (`micro_harness/headless.py`, `--headless --help` para todas las opciones) es el que usa la
+evaluación de agente de Context Kernel: no abre navegador ni pide permisos (`allow_all`), confía en el workspace y no
+guarda nada en los ajustes del usuario (la configuración y los servidores MCP viven sólo en ese proceso).
 
 ---
 

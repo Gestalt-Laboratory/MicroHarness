@@ -63,6 +63,9 @@ class MCPServerConfig(BaseModel):
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     inherit_env: bool = False
+    # Names of variables copied from MicroHarness's own environment (e.g. an API key the server needs), so the value
+    # never has to be written in mcp_servers.json.
+    inherit_env_keys: list[str] = Field(default_factory=list)
     url: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
     timeout_s: float = 20.0
@@ -78,6 +81,9 @@ def build_mcp_env(
         env = {str(k): str(v) for k, v in src.items()}
     else:
         env = {str(k): str(v) for k, v in src.items() if str(k).upper() in MCP_SAFE_ENV_KEYS}
+        for key in server.inherit_env_keys or []:
+            if key in src:
+                env[str(key)] = str(src[key])
     for k, v in (server.env or {}).items():
         env[str(k)] = str(v)
     return env
@@ -421,6 +427,12 @@ class MCPManager:
             self._servers = cleaned
             self._write_scrubbed_servers(cleaned)
             return [s.model_copy(deep=True) for s in self._servers]
+
+    def use_servers(self, servers: list[MCPServerConfig]) -> None:
+        """Use these servers in this process only: nothing is written to mcp_servers.json or the credential store."""
+        with self._lock:
+            self._servers = [s.model_copy(deep=True) for s in servers]
+            self._tool_map.clear()
 
     def clear_tool_map(self) -> None:
         with self._lock:
