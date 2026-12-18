@@ -36,6 +36,7 @@ import { FileBrowserModal } from '../components/FileBrowserModal'
 import { MarkdownView } from '../components/MarkdownView'
 import { InjectedMessage, StrictOptions, StrictPhaseBar, StrictState } from '../ck/StrictOptions'
 import { ChatContextBar } from '../ck/selectors'
+import { withBase } from '../base'
 import {
   AIProviderInfo,
   AgentConfig,
@@ -520,7 +521,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
     setLiveItems([])
 
     try {
-      const res = await fetch(`/api/agent/sessions/${targetSession.id}/run`, {
+      const res = await fetch(withBase(`/api/agent/sessions/${targetSession.id}/run`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -6,12 +6,14 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+import { withBase } from '../base'
+
 const OWN = /^\/(info|chat-projects\/|chat-specs\/|chat-workspace\/|specs-draft)/
 
 /** The MicroHarness URL for a panel path. */
 export function ckUrl(path: string): string {
-  if (OWN.test(path)) return `/api/ck${path}`
-  if (path.startsWith('/api/')) return `/api/ck/hub${path}`
+  if (OWN.test(path)) return withBase(`/api/ck${path}`)
+  if (path.startsWith('/api/')) return withBase(`/api/ck/hub${path}`)
   throw new Error(`Ruta del hub no válida: ${path}`)
 }
 
