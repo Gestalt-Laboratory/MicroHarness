@@ -1888,6 +1888,14 @@ export const AgentPage: React.FC<AgentPageProps> = ({
                   </div>
                 )}
 
+                {status?.ck_engine?.managed && (
+                  <div className="pill info" style={{ marginBottom: 10 }}>
+                    {status.ck_engine.in_use
+                      ? `«${status.ck_engine.server_name}» usa el motor de Context Kernel de la Plataforma (${status.ck_engine.url}); la configuración de abajo con ese nombre no se usa.`
+                      : `La sesión es confidencial: «${status.ck_engine.server_name}» usa el motor configurado abajo, no el de la Plataforma (que no es confidencial).`}
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   {mcpServers.map((srv) => (
                     <div

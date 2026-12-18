@@ -17,6 +17,9 @@ from pydantic import BaseModel, Field
 
 from micro_harness.browser import BROWSER_TOOL_SCHEMA, NativeBrowserManager
 from micro_harness.context_kernel import (
+    set_remote_routers,
+    set_router_ports,
+    verify_remote_router,
     confidential_lock_denial,
     confidential_session_refusal,
     has_confidential_mark,
@@ -137,6 +140,11 @@ class AgentConfig(BaseModel):
     ck_hub_url: str = "http://127.0.0.1:8765"
     ck_hub_autostart: bool = True
     ck_repo_dir: str = ""
+    # Ports OmniLLm's router listens on besides 7870 (a confidential session sends it `X-OmniLLm-Confidencial: 1`).
+    omnillm_router_ports: list[int] = Field(default_factory=list)
+    # OmniLLm's router on other company machines (http://192.168.1.10:7870): a confidential session may use one once
+    # it confirms that the key is one of its NDA clients (context_kernel.verify_remote_router).
+    omnillm_remote_routers: list[str] = Field(default_factory=list)
 
 
 def audit_log_path_error(raw: str) -> str:
@@ -178,6 +186,8 @@ class AgentHarness:
         self._on_complete = on_complete
         self.approval_timeout_s = max(0.05, float(approval_timeout_s or 300.0))
         self._config = self._load_config()
+        set_router_ports(self._config.omnillm_router_ports)
+        set_remote_routers(self._config.omnillm_remote_routers)
         self._abort_events: dict[str, asyncio.Event] = {}
         self._pending_approvals: dict[str, asyncio.Future[str]] = {}
         self._pending_approval_meta: dict[str, dict[str, Any]] = {}
@@ -256,6 +266,7 @@ class AgentHarness:
 
     async def close(self) -> None:
         await self.browser.close()
+        self.mcp.close()
 
     def _load_config(self) -> AgentConfig:
         if self.config_file.exists():
@@ -295,6 +306,8 @@ class AgentHarness:
         """
         with self._lock:
             self._config = cfg.model_copy(deep=True)
+            set_router_ports(self._config.omnillm_router_ports)
+            set_remote_routers(self._config.omnillm_remote_routers)
 
     def get_config_masked(self) -> AgentConfig:
         with self._lock:
@@ -348,6 +361,8 @@ class AgentHarness:
                     self._secrets.set_secret(key_name, ucfg.api_key)
 
             self._config = next_cfg
+            set_router_ports(next_cfg.omnillm_router_ports)
+            set_remote_routers(next_cfg.omnillm_remote_routers)
             self._write_scrubbed_config(self._config)
             return self._config.model_copy(deep=True)
 
@@ -458,6 +473,8 @@ class AgentHarness:
         if cfg.enable_browser:
             schemas.append(BROWSER_TOOL_SCHEMA)
         if cfg.enable_mcp:
+            # The Plataforma's Context Kernel engine is not confidential: a confidential session keeps its own.
+            self.mcp.select_context_engine(cfg.ck_server_name, use_managed=not cfg.ck_confidential)
             mcp_schemas, _, mcp_errors = await self.mcp.discover_all_tools()
             schemas.extend(mcp_schemas)
             warnings.extend(mcp_errors)
@@ -1120,6 +1137,8 @@ class AgentHarness:
 
         cfg = self.get_config()
         ep = self.session_endpoint(ep, cfg, session)
+        if cfg.ck_confidential or session.confidential:
+            await verify_remote_router(ep)  # an OmniLLm router on another machine: is this an NDA key?
         # Verified confidential: NDA material may go to this model (and to a `CK_CONFIDENTIAL` engine).
         verified = is_verified_confidential_session(cfg.ck_confidential, ep)
         if session.confidential and not verified:
@@ -1723,6 +1742,8 @@ class AgentHarness:
             raise RuntimeError(ep.reason or "No hay endpoint LLM disponible para compactar.")
         cfg = self.get_config()
         ep = self.session_endpoint(ep, cfg, session)
+        if session.confidential:
+            await verify_remote_router(ep)
         if session.confidential and not is_verified_confidential_session(cfg.ck_confidential, ep):
             # The transcript would go to a model that isn't a verified local one.
             raise RuntimeError(confidential_session_refusal(ep.provider_name))

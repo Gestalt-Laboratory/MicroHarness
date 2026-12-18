@@ -86,6 +86,8 @@ type Cfg = AgentConfig & {
   ck_hub_url?: string
   ck_hub_autostart?: boolean
   ck_repo_dir?: string
+  omnillm_router_ports?: number[]
+  omnillm_remote_routers?: string[]
 }
 
 export function StrictOptions({ config, onChange }: { config: AgentConfig; onChange: (next: AgentConfig) => void }) {
@@ -93,6 +95,12 @@ export function StrictOptions({ config, onChange }: { config: AgentConfig; onCha
   const set = (patch: Partial<Cfg>) => onChange({ ...cfg, ...patch } as AgentConfig)
   const [checksDraft, setChecksDraft] = useState(JSON.stringify(cfg.strict_checks || [], null, 2))
   const [checksError, setChecksError] = useState('')
+  const portsKey = (cfg.omnillm_router_ports || []).join(', ')
+  const [portsDraft, setPortsDraft] = useState(portsKey)
+  useEffect(() => setPortsDraft(portsKey), [portsKey])
+  const remoteKey = (cfg.omnillm_remote_routers || []).join('\n')
+  const [remoteDraft, setRemoteDraft] = useState(remoteKey)
+  useEffect(() => setRemoteDraft(remoteKey), [remoteKey])
   useEffect(() => setChecksDraft(JSON.stringify(cfg.strict_checks || [], null, 2)), [JSON.stringify(cfg.strict_checks || [])])
 
   return (
@@ -127,10 +135,48 @@ export function StrictOptions({ config, onChange }: { config: AgentConfig; onCha
           <label>Servidor MCP de Context Kernel</label>
           <input className="input mono" value={cfg.ck_server_name ?? 'context-kernel'} onChange={(e) => set({ ck_server_name: e.target.value })} />
         </div>
-        <label className="toggle-row" title="Sólo cuenta con un modelo local verificado: una URL loopback de un proveedor marcado «motor local, no un proxy» o el router de OmniLLm (127.0.0.1:7870, que recibe X-OmniLLm-Confidencial: 1). Con cualquier otro la sesión nunca es confidencial">
+        <label className="toggle-row" title="Sólo cuenta con un modelo local verificado: una URL loopback de un proveedor marcado «motor local, no un proxy» o el router de OmniLLm (127.0.0.1:7870 u otro puerto suyo indicado abajo, que recibe X-OmniLLm-Confidencial: 1). Con cualquier otro la sesión nunca es confidencial">
           <input type="checkbox" checked={!!cfg.ck_confidential} onChange={(e) => set({ ck_confidential: e.target.checked })} />
           <span>Sesión confidencial (NDA): sólo con un modelo local verificado</span>
         </label>
+        <div className="field">
+          <label title="El router de OmniLLm en 127.0.0.1 cuenta como modelo local verificado sólo en estos puertos (7870, el suyo por defecto, siempre cuenta). Pon aquí el puerto si lo cambiaste en OmniLLm.">
+            Otros puertos del router de OmniLLm (además de 7870)
+          </label>
+          <input
+            className="input mono"
+            placeholder="p. ej. 7871"
+            value={portsDraft}
+            onChange={(e) => setPortsDraft(e.target.value)}
+            onBlur={() =>
+              set({
+                omnillm_router_ports: portsDraft
+                  .split(/[,\s]+/)
+                  .map((v) => Number(v))
+                  .filter((n) => Number.isInteger(n) && n > 0 && n < 65536),
+              })
+            }
+          />
+        </div>
+        <div className="field" style={{ gridColumn: '1 / -1' }}>
+          <label title="Un OmniLLm en otro equipo de la compañía (un servidor). Una sesión confidencial lo usa sólo si su clave omk_ es de un cliente marcado NDA en ese router, que entonces sólo la envía a backends privados. Las peticiones viajan sin cifrar por la red local.">
+            Routers de OmniLLm en otros equipos (una URL por línea, p. ej. http://192.168.1.10:7870)
+          </label>
+          <textarea
+            className="textarea mono"
+            rows={2}
+            value={remoteDraft}
+            onChange={(e) => setRemoteDraft(e.target.value)}
+            onBlur={() =>
+              set({
+                omnillm_remote_routers: remoteDraft
+                  .split('\n')
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              })
+            }
+          />
+        </div>
         <div className="field" style={{ gridColumn: '1 / -1' }}>
           <label>Alcance máximo que un plan puede editar (una ruta por línea; vacío = lo decide el plan)</label>
           <textarea

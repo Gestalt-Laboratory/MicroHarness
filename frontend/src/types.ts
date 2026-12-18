@@ -513,6 +513,8 @@ export interface AgentStatus {
   provider_name?: string
   api_format?: 'openai' | 'anthropic'
   standalone?: boolean
+  // Context Kernel engine supervised by the Plataforma (MICROHARNESS_CK_ENGINE_URL)
+  ck_engine?: { managed: boolean; url: string; server_name: string; in_use: boolean }
 }
 
 export interface AgentPromptEntry {

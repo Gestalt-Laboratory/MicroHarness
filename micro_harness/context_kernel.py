@@ -9,8 +9,14 @@ Implements Phase 2 of ``context-kernel/spec/ecosistema.md`` (§2, §3.4, §5):
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import hashlib
+import ipaddress
 import json
+import os
+import socket
+import time
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,22 +85,172 @@ def is_loopback_endpoint(base_url: str) -> bool:
 # any backend that isn't private (§3): no automatic fallback to the cloud.
 OMNILLM_ROUTER_PORT = 7870
 CONFIDENTIAL_HEADER = "X-OmniLLm-Confidencial"
+# OmniLLm lets its router listen on another port: these name it (comma separated; `omnillm_router_ports` in the
+# settings too, which only this machine can change). 7870, its default, always counts.
+ROUTER_PORTS_ENV = "MICROHARNESS_OMNILLM_ROUTER_PORTS"
+_configured_router_ports: frozenset[int] = frozenset()
+
+
+def _valid_ports(values: Any) -> frozenset[int]:
+    out: set[int] = set()
+    for raw in values or []:
+        try:
+            port = int(str(raw).strip())
+        except (TypeError, ValueError):
+            continue
+        if 0 < port < 65536:
+            out.add(port)
+    return frozenset(out)
+
+
+def set_router_ports(ports: Any) -> None:
+    """The router ports from the settings (`AgentConfig.omnillm_router_ports`), for this process."""
+    global _configured_router_ports
+    _configured_router_ports = _valid_ports(ports)
+
+
+def omnillm_router_ports(environ: Optional[dict[str, str]] = None) -> frozenset[int]:
+    src = os.environ if environ is None else environ
+    from_env = _valid_ports(str(src.get(ROUTER_PORTS_ENV, "") or "").split(","))
+    return frozenset({OMNILLM_ROUTER_PORT}) | from_env | _configured_router_ports
 
 
 def is_omnillm_router_endpoint(base_url: str) -> bool:
-    """True when *base_url* is OmniLLm's router on this machine (loopback, port 7870)."""
+    """True when *base_url* is OmniLLm's router on this machine: loopback and one of its ports (7870 by default,
+    plus those named in MICROHARNESS_OMNILLM_ROUTER_PORTS or the settings)."""
     if not is_loopback_endpoint(base_url):
         return False
     try:
-        return urllib.parse.urlsplit(base_url.strip()).port == OMNILLM_ROUTER_PORT
+        return urllib.parse.urlsplit(base_url.strip()).port in omnillm_router_ports()
     except ValueError:
         return False
+
+
+# OmniLLm's router on another company machine (a server): only one the user declared in the settings
+# (`omnillm_remote_routers`, changed only from this machine), on a private address, and only once it confirms that the
+# session's key is one of its NDA clients — the router then sends that key only to private backends, whatever the
+# request says (`GET /v1/omnillm/client`). The check is cached for a while per router and key.
+REMOTE_VERIFY_TTL_S = 600.0
+_remote_routers: tuple[tuple[str, str, int], ...] = ()
+_remote_verified: dict[str, float] = {}
+
+
+def _origin(url: str) -> Optional[tuple[str, str, int]]:
+    try:
+        parts = urllib.parse.urlsplit((url or "").strip())
+        port = parts.port
+    except ValueError:
+        return None
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if parts.scheme not in ("http", "https") or not host:
+        return None
+    return parts.scheme, host, port or (443 if parts.scheme == "https" else 80)
+
+
+def remote_router_error(url: str) -> str:
+    """Why *url* can't be a remote router, or "": an http(s) URL of another machine (no path needed)."""
+    origin = _origin(url)
+    if origin is None:
+        return f"«{url}» no es una URL http(s) (p. ej. http://192.168.1.10:7870)."
+    if is_loopback_host(origin[1]):
+        return f"«{url}» es este equipo: el router local no hace falta declararlo."
+    try:
+        ip = ipaddress.ip_address(origin[1])
+    except ValueError:
+        return ""  # a name: its addresses are checked when it is verified
+    if not _private_ip(ip):
+        return f"«{url}» es una dirección pública: el material NDA no sale de los equipos de la compañía."
+    return ""
+
+
+def set_remote_routers(urls: Any) -> None:
+    """The remote routers from the settings (`AgentConfig.omnillm_remote_routers`), for this process."""
+    global _remote_routers
+    found = []
+    for raw in urls or []:
+        origin = _origin(str(raw))
+        if origin is not None and not remote_router_error(str(raw)) and origin not in found:
+            found.append(origin)
+    if tuple(found) != _remote_routers:
+        _remote_verified.clear()
+    _remote_routers = tuple(found)
+
+
+def is_remote_router_endpoint(base_url: str) -> bool:
+    origin = _origin(base_url)
+    return origin is not None and origin in _remote_routers
+
+
+def _private_ip(ip: Any) -> bool:
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local) and not ip.is_unspecified
+
+
+def _verified_key(base_url: str, api_key: str) -> str:
+    origin = _origin(base_url)
+    return hashlib.sha256(json.dumps([origin, api_key]).encode("utf-8")).hexdigest()
+
+
+def is_remote_router_verified(base_url: str, api_key: str) -> bool:
+    if not api_key or not is_remote_router_endpoint(base_url):
+        return False
+    expiry = _remote_verified.get(_verified_key(base_url, api_key))
+    return expiry is not None and expiry > time.monotonic()
+
+
+async def _resolves_privately(host: str, port: int) -> bool:
+    try:
+        ip = ipaddress.ip_address(host)
+        return _private_ip(ip)
+    except ValueError:
+        pass
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM)
+    except OSError:
+        return False
+    addrs = {info[4][0] for info in infos}
+    try:
+        return bool(addrs) and all(_private_ip(ipaddress.ip_address(a.split("%", 1)[0])) for a in addrs)
+    except ValueError:
+        return False
+
+
+def _client_url(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    return (base if base.endswith("/v1") else base + "/v1") + "/omnillm/client"
+
+
+async def verify_remote_router(endpoint: Any, *, transport: Optional[httpx.AsyncBaseTransport] = None) -> bool:
+    """Ask a declared remote router whether the endpoint's key is an NDA client; cache the answer (see above)."""
+    base_url = str(getattr(endpoint, "base_url", "") or "")
+    api_key = str(getattr(endpoint, "api_key", "") or "")
+    if not api_key or not is_remote_router_endpoint(base_url):
+        return False
+    if is_remote_router_verified(base_url, api_key):
+        return True
+    key = _verified_key(base_url, api_key)
+    _remote_verified.pop(key, None)
+    origin = _origin(base_url)
+    assert origin is not None
+    if not await _resolves_privately(origin[1], origin[2]):
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), transport=transport, follow_redirects=False) as http:
+            resp = await http.get(_client_url(base_url), headers={"Authorization": f"Bearer {api_key}"})
+        data = resp.json() if resp.status_code == 200 else {}
+    except (httpx.HTTPError, ValueError):
+        return False
+    if isinstance(data, dict) and data.get("object") == "omnillm.client" and data.get("nda") is True:
+        _remote_verified[key] = time.monotonic() + REMOTE_VERIFY_TTL_S
+        return True
+    return False
 
 
 def with_confidential_header(endpoint: Any) -> Any:
     """The endpoint with ``X-OmniLLm-Confidencial: 1`` added when it is OmniLLm's router (a copy; else unchanged)."""
     base_url = str(getattr(endpoint, "base_url", "") or "")
-    if not is_omnillm_router_endpoint(base_url):
+    if not (is_omnillm_router_endpoint(base_url) or is_remote_router_endpoint(base_url)):
         return endpoint
     headers = dict(getattr(endpoint, "extra_headers", None) or {})
     if headers.get(CONFIDENTIAL_HEADER) == "1":
@@ -110,12 +266,15 @@ def is_verified_confidential_endpoint(endpoint: Any) -> bool:
     loopback AND either a direct local engine the user declared as such (``local_engine``: «el endpoint es un motor
     local, no un proxy») or OmniLLm's router with ``X-OmniLLm-Confidencial: 1`` on its requests, which makes the
     router refuse non-private backends. A bare URL string carries neither, so it is never verified.
+
+    On another machine only a declared remote router counts, once it confirmed (``verify_remote_router``) that the
+    session's key is one of its NDA clients.
     """
     if isinstance(endpoint, str) or endpoint is None:
         return False
     base_url = str(getattr(endpoint, "base_url", "") or "")
     if not is_loopback_endpoint(base_url):
-        return False
+        return is_remote_router_verified(base_url, str(getattr(endpoint, "api_key", "") or ""))
     if bool(getattr(endpoint, "local_engine", False)):
         return True
     headers = getattr(endpoint, "extra_headers", None) or {}

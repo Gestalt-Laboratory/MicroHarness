@@ -12,6 +12,7 @@ import hmac
 import ipaddress
 import os
 from http.cookies import SimpleCookie
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, MutableMapping, Optional
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
@@ -87,6 +88,41 @@ def is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(clean.split("%", 1)[0]).is_loopback
     except ValueError:
         return False
+
+
+def is_remote_scope(scope: Any) -> bool:
+    """Whether an ASGI request comes from another machine (a non-loopback client address)."""
+    client = scope.get("client") if hasattr(scope, "get") else None
+    if not client or not isinstance(client, (tuple, list)):
+        return False
+    ip = str(client[0] or "").strip().lower()
+    if not ip:
+        return False
+    # TestClient uses 'testclient'; treat only explicit remote/non-loopback IPs as remote
+    if ip in ("testclient", "127.0.0.1", "::1", "localhost") or ip.startswith("127."):
+        return False
+    return True
+
+
+def _real(raw: str) -> Optional[Path]:
+    try:
+        return Path(os.path.realpath(Path(raw).expanduser()))
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def workspace_within(raw: str, roots: Iterable[str]) -> bool:
+    """Whether the folder *raw* is one of *roots* or inside one (real paths: a link can't lead out of them)."""
+    target = _real(raw)
+    if target is None:
+        return False
+    for root in roots:
+        if not str(root or "").strip():
+            continue
+        base = _real(str(root))
+        if base is not None and (target == base or target.is_relative_to(base)):
+            return True
+    return False
 
 
 def hosts_from_env(var_name: str) -> list[str]:
@@ -226,16 +262,7 @@ class LocalOnlyMiddleware:
 
     @staticmethod
     def _is_remote_client(scope: Scope) -> bool:
-        client = scope.get("client")
-        if not client or not isinstance(client, (tuple, list)):
-            return False
-        ip = str(client[0] or "").strip().lower()
-        if not ip:
-            return False
-        # TestClient uses 'testclient'; treat only explicit remote/non-loopback IPs as remote
-        if ip in ("testclient", "127.0.0.1", "::1", "localhost") or ip.startswith("127."):
-            return False
-        return True
+        return is_remote_scope(scope)
 
     @staticmethod
     async def _send_text(send: Send, status: int, text: str) -> None:
