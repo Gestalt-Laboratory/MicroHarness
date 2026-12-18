@@ -5,10 +5,11 @@ Implements Phase 2 of ``context-kernel/spec/ecosistema.md`` (§2, §3.4, §5):
   ``read_standards``, ``hub_record_turn``).
 - Local ``ck-hub`` REST client for project listing, JSONL session sync/materialization, and ``HandoffBundle`` import.
 - ``[confidencial]`` signal detection and turn-level lockdown of file/shell tools unless the session is explicitly
-  configured as confidential on a verified loopback inference endpoint.
+  configured as confidential on a verified local inference endpoint (``is_verified_confidential_endpoint``).
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import urllib.parse
 from dataclasses import dataclass, field
@@ -18,15 +19,32 @@ from typing import Any, Optional
 import httpx
 
 from micro_harness.local_only import is_loopback_host
+from micro_harness.strict.phases import confidential_env
 
 CLIENT_NAME = "micro-harness"
 PROTOCOL_VERSION = "2025-06-18"
 CONFIDENTIAL_MARK = "[confidencial]"
 MAX_REQUIREMENT_LINES = 60
 
-# Core/skill tools that read or mutate local files or execute commands: locked on [confidencial] refusal.
+# Core/skill tools that read or mutate local files or execute commands. Kept for compatibility: light mode's lock
+# (`confidential_lock_denial`) now denies every tool but the read-only Context Kernel ones.
 CONFIDENTIAL_LOCKED_TOOLS = frozenset(
     {"read", "list_dir", "glob", "grep", "write", "edit", "bash", "skill"}
+)
+
+# Read-only Context Kernel engine tools (the strict gate's ENGINE_READ_TOOLS): still allowed under the lock.
+CK_READ_ONLY_TOOLS = frozenset(
+    {
+        "get_context",
+        "search",
+        "read_note",
+        "neighbors",
+        "explain",
+        "hub_search_sessions",
+        "hub_get_handoff",
+        "read_requirements",
+        "read_standards",
+    }
 )
 
 _TIMEOUT = httpx.Timeout(connect=4.0, read=30.0, write=10.0, pool=5.0)
@@ -46,19 +64,95 @@ def has_confidential_mark(text: str) -> bool:
 
 
 def is_loopback_endpoint(base_url: str) -> bool:
-    """Return True iff *base_url* targets a local loopback host (127.0.0.1, localhost, ::1)."""
+    """Return True iff *base_url* targets a local loopback host (`localhost`, 127.0.0.0/8, ``::1``)."""
     raw = (base_url or "").strip()
     if not raw:
         return False
-    host = (urllib.parse.urlsplit(raw).hostname or "").strip().lower()
-    if not host:
+    try:
+        host = (urllib.parse.urlsplit(raw).hostname or "").strip().lower()
+    except ValueError:
         return False
-    return is_loopback_host(host) or host.startswith("127.")
+    return bool(host) and is_loopback_host(host)
 
 
-def is_verified_confidential_session(ck_confidential: bool, endpoint_base_url: str) -> bool:
-    """A session may handle NDA material only when explicitly marked confidential AND routed to loopback."""
-    return bool(ck_confidential and is_loopback_endpoint(endpoint_base_url))
+# OmniLLm's unified router (spec/ecosistema.md §1). With `X-OmniLLm-Confidencial: 1` on a request it refuses with 403
+# any backend that isn't private (§3): no automatic fallback to the cloud.
+OMNILLM_ROUTER_PORT = 7870
+CONFIDENTIAL_HEADER = "X-OmniLLm-Confidencial"
+
+
+def is_omnillm_router_endpoint(base_url: str) -> bool:
+    """True when *base_url* is OmniLLm's router on this machine (loopback, port 7870)."""
+    if not is_loopback_endpoint(base_url):
+        return False
+    try:
+        return urllib.parse.urlsplit(base_url.strip()).port == OMNILLM_ROUTER_PORT
+    except ValueError:
+        return False
+
+
+def with_confidential_header(endpoint: Any) -> Any:
+    """The endpoint with ``X-OmniLLm-Confidencial: 1`` added when it is OmniLLm's router (a copy; else unchanged)."""
+    base_url = str(getattr(endpoint, "base_url", "") or "")
+    if not is_omnillm_router_endpoint(base_url):
+        return endpoint
+    headers = dict(getattr(endpoint, "extra_headers", None) or {})
+    if headers.get(CONFIDENTIAL_HEADER) == "1":
+        return endpoint
+    headers[CONFIDENTIAL_HEADER] = "1"
+    return dataclasses.replace(endpoint, extra_headers=headers)
+
+
+def is_verified_confidential_endpoint(endpoint: Any) -> bool:
+    """Whether NDA material may be sent to this resolved endpoint.
+
+    A loopback URL is not enough: a local proxy (LiteLLM, OmniLLm's router) may forward to the cloud. It must be
+    loopback AND either a direct local engine the user declared as such (``local_engine``: «el endpoint es un motor
+    local, no un proxy») or OmniLLm's router with ``X-OmniLLm-Confidencial: 1`` on its requests, which makes the
+    router refuse non-private backends. A bare URL string carries neither, so it is never verified.
+    """
+    if isinstance(endpoint, str) or endpoint is None:
+        return False
+    base_url = str(getattr(endpoint, "base_url", "") or "")
+    if not is_loopback_endpoint(base_url):
+        return False
+    if bool(getattr(endpoint, "local_engine", False)):
+        return True
+    headers = getattr(endpoint, "extra_headers", None) or {}
+    return is_omnillm_router_endpoint(base_url) and str(headers.get(CONFIDENTIAL_HEADER, "")) == "1"
+
+
+def is_verified_confidential_session(ck_confidential: bool, endpoint: Any) -> bool:
+    """A session may handle NDA material only when explicitly marked confidential AND its endpoint is verified."""
+    return bool(ck_confidential and is_verified_confidential_endpoint(endpoint))
+
+
+def confidential_session_refusal(provider_name: str = "") -> str:
+    """The error for a session holding NDA material whose current model isn't a verified local one."""
+    who = f" ({provider_name})" if provider_name else ""
+    return (
+        f"{CONFIDENTIAL_MARK} Esta sesión contiene material confidencial (NDA) de Context Kernel y el modelo actual"
+        f"{who} no es un modelo local verificado: no se le envía el historial. Vuelve a un modelo local verificado "
+        "(«Sesión confidencial» activada y un motor local declarado como tal o el router de OmniLLm) o empieza una "
+        "sesión nueva."
+    )
+
+
+def env_is_confidential(env: Optional[dict[str, str]]) -> bool:
+    """Whether ``CK_CONFIDENTIAL`` in *env* turns confidential mode on (anything but empty, 0, false, no, off)."""
+    return confidential_env(dict(env or {}))
+
+
+def confidential_lock_denial(tool_name: str, ck_tool_prefix: str, reason: str) -> Optional[str]:
+    """Light mode's lock after a ``[confidencial]`` mark: only read-only Context Kernel tools still run this turn."""
+    if tool_name.startswith(ck_tool_prefix) and tool_name[len(ck_tool_prefix) :] in CK_READ_ONLY_TOOLS:
+        return None
+    return (
+        f'{CONFIDENTIAL_MARK} Acceso denegado a "{tool_name}": Context Kernel ha marcado este trabajo como confidencial '
+        "(NDA) y esta sesión no es confidencial con un modelo local verificado, así que durante el resto del turno "
+        "sólo se permiten consultas de lectura al motor. Responde sin leer ni cambiar archivos: el proyecto se abre "
+        f"en una sesión confidencial de MicroHarness con un modelo local. Motivo: {reason[:300]}"
+    )
 
 
 def format_context_package(project: str, package: dict[str, Any]) -> tuple[str, list[str]]:

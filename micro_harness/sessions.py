@@ -29,6 +29,20 @@ class AgentSession(BaseModel):
     created_at: float = 0.0
     updated_at: float = 0.0
     messages: list[dict[str, Any]] = Field(default_factory=list)
+    # Sticky: material from Context Kernel's confidential (NDA) side entered the history. From then on the session
+    # only runs (or compacts) on a verified confidential endpoint; it is never cleared.
+    confidential: bool = False
+    # Model of the last turn and the strict mode's governance snapshot (phase, plan, scope, citations, verification),
+    # for ck-hub's MicroHarness adapter. Absent in older files.
+    model: str = ""
+    governance: Optional[dict[str, Any]] = None
+
+
+def stamp_message(msg: dict[str, Any], now: Optional[float] = None) -> dict[str, Any]:
+    """Give a new session message its creation time (epoch seconds, like the header's dates) if it has none."""
+    if "timestamp" not in msg:
+        msg["timestamp"] = time.time() if now is None else now
+    return msg
 
 
 class SessionStore:
@@ -54,6 +68,12 @@ class SessionStore:
             "created_at": session.created_at,
             "updated_at": session.updated_at,
         }
+        if session.confidential:
+            header["confidential"] = True
+        if session.model:
+            header["model"] = session.model
+        if session.governance:
+            header["governance"] = session.governance
         lines = [json.dumps(header, ensure_ascii=False)]
         for msg in session.messages:
             lines.append(json.dumps({"type": "message", "message": msg}, ensure_ascii=False))
@@ -92,6 +112,9 @@ class SessionStore:
             created_at=float(meta.get("created_at") or now),
             updated_at=float(meta.get("updated_at") or now),
             messages=messages,
+            confidential=meta.get("confidential") is True,
+            model=str(meta.get("model") or "") if isinstance(meta.get("model"), str) else "",
+            governance=meta.get("governance") if isinstance(meta.get("governance"), dict) else None,
         )
 
     def create_session(self, title: str = "Nueva sesión", workspace: str = "") -> AgentSession:

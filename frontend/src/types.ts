@@ -359,6 +359,8 @@ export interface ProviderUserConfig {
   api_key: string
   model: string
   api_format?: 'openai' | 'anthropic' | null
+  /** El endpoint es un motor local, no un proxy: sólo así una URL loopback vale para una sesión confidencial (NDA). */
+  local_engine?: boolean
 }
 
 export interface AIProviderInfo {
@@ -463,6 +465,7 @@ export interface AgentConfig {
   base_url_override: string
   model_override: string
   api_key_override: string
+  base_url_override_local_engine?: boolean
   extra_system_note: string
   allowed_paths?: string[]
   tool_approvals?: Record<string, 'ask' | 'allow'>
@@ -549,6 +552,10 @@ export interface AgentSession {
   workspace: string
   created_at: number
   updated_at: number
+  /** Sticky: material confidencial (NDA) de Context Kernel entró en el historial. */
+  confidential?: boolean
+  model?: string
+  governance?: Record<string, unknown> | null
   messages: Array<{
     role: 'user' | 'assistant' | 'tool'
     content?: string

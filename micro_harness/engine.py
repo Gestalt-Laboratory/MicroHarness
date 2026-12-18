@@ -9,15 +9,21 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Optional
 
 import httpx
 from pydantic import BaseModel, Field
 
 from micro_harness.browser import BROWSER_TOOL_SCHEMA, NativeBrowserManager
-from micro_harness.context_kernel import is_verified_confidential_session
-from micro_harness.mcp_client import MCPManager
+from micro_harness.context_kernel import (
+    confidential_lock_denial,
+    confidential_session_refusal,
+    has_confidential_mark,
+    is_verified_confidential_session,
+    with_confidential_header,
+)
+from micro_harness.mcp_client import MCPManager, mcp_confidential_refusal
 from micro_harness.permissions import (
     PermissionDecision,
     PermissionManager,
@@ -34,9 +40,9 @@ from micro_harness.secrets import (
     mask_secret,
     write_private_text,
 )
-from micro_harness.sessions import AgentSession, SessionStore
+from micro_harness.sessions import AgentSession, SessionStore, stamp_message
 from micro_harness.skills import SKILL_TOOL_SCHEMA, SkillStore, execute_skill_tool
-from micro_harness.strict.service import StrictConfig, StrictHarness
+from micro_harness.strict.service import StrictConfig, StrictHarness, mcp_tool_prefix
 from micro_harness.strict.verification import VerificationCheck
 from micro_harness.tools import CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
 
@@ -71,6 +77,9 @@ class EndpointInfo:
     provider_id: str = "omnillm"
     provider_name: str = "OmniLLm"
     extra_headers: dict[str, str] = field(default_factory=dict)
+    # The user declared this endpoint a direct local engine (not a proxy): with a loopback URL it is a verified model
+    # for a confidential session (context_kernel.is_verified_confidential_endpoint).
+    local_engine: bool = False
 
 
 class AgentConfig(BaseModel):
@@ -94,6 +103,8 @@ class AgentConfig(BaseModel):
     base_url_override: str = ""
     model_override: str = ""
     api_key_override: str = ""
+    # The override URL is a local engine, not a proxy (see ProviderUserConfig.local_engine).
+    base_url_override_local_engine: bool = False
     extra_system_note: str = ""
     allowed_paths: list[str] = Field(default_factory=list)
     tool_approvals: dict[str, Literal["ask", "allow"]] = Field(
@@ -118,13 +129,26 @@ class AgentConfig(BaseModel):
     strict_max_tool_output_chars: int = 0
     # Name of the Context Kernel MCP server in mcp_servers.json.
     ck_server_name: str = "context-kernel"
-    # NDA session: only honoured with a loopback model endpoint (see context_kernel.is_verified_confidential_session).
+    # NDA session: only honoured with a verified local model endpoint — loopback AND a provider declared as a local
+    # engine, or OmniLLm's router with `X-OmniLLm-Confidencial: 1` (context_kernel.is_verified_confidential_endpoint).
     ck_confidential: bool = False
     # Context Kernel hub (the «Context Kernel» page): its API URL, whether to start `ck-hub serve` when nothing
     # answers there, and the Context Kernel checkout to start it from (also CK_REPO_DIR).
     ck_hub_url: str = "http://127.0.0.1:8765"
     ck_hub_autostart: bool = True
     ck_repo_dir: str = ""
+
+
+def audit_log_path_error(raw: str) -> str:
+    """Why `strict_audit_log` can't be saved, or "": it must stay inside the workspace (relative, without `..`)."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if Path(text).is_absolute() or PureWindowsPath(text).is_absolute() or PureWindowsPath(text).drive or text.startswith(("/", "\\")):
+        return "El registro de auditoría del modo estricto debe ser una ruta relativa al workspace."
+    if any(part == ".." for part in PureWindowsPath(text).parts) or any(part == ".." for part in Path(text).parts):
+        return "El registro de auditoría del modo estricto no puede salir del workspace («..»)."
+    return ""
 
 
 class AgentHarness:
@@ -161,9 +185,17 @@ class AgentHarness:
         self._strict: Optional[StrictHarness] = None
         self._strict_key: Optional[str] = None
 
-    def strict_for(self, cfg: AgentConfig, endpoint_base_url: str) -> StrictHarness:
+    @staticmethod
+    def session_endpoint(ep: EndpointInfo, cfg: AgentConfig, session: Optional[AgentSession] = None) -> EndpointInfo:
+        """The endpoint a session's requests go to: in a confidential session (configured, or sticky because NDA
+        material entered its history) OmniLLm's router gets `X-OmniLLm-Confidencial: 1` on every request."""
+        if cfg.ck_confidential or (session is not None and session.confidential):
+            return with_confidential_header(ep)
+        return ep
+
+    def strict_for(self, cfg: AgentConfig, endpoint: EndpointInfo) -> StrictHarness:
         """The strict-mode service for the current settings (rebuilt, with fresh state, when they change)."""
-        confidential = is_verified_confidential_session(cfg.ck_confidential, endpoint_base_url)
+        confidential = is_verified_confidential_session(cfg.ck_confidential, endpoint)
         key = json.dumps(
             [
                 cfg.strict_turn_mode,
@@ -332,6 +364,7 @@ class AgentHarness:
                 api_format=base_endpoint.api_format,
                 provider_id="custom",
                 provider_name="Endpoint personalizado",
+                local_engine=cfg.base_url_override_local_engine,
             )
 
         pid = (cfg.active_provider or "omnillm").strip()
@@ -350,6 +383,7 @@ class AgentHarness:
                     api_format="openai",
                     provider_id="omnillm",
                     provider_name="OmniLLm",
+                    local_engine=ucfg.local_engine or base_endpoint.local_engine,
                 )
             return EndpointInfo(
                 base_url="",
@@ -410,6 +444,7 @@ class AgentHarness:
             provider_id=pid,
             provider_name=provider_name,
             extra_headers=extra_headers,
+            local_engine=ucfg.local_engine,
         )
 
     async def collect_tools(self) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1084,23 +1119,70 @@ class AgentHarness:
             return
 
         cfg = self.get_config()
+        ep = self.session_endpoint(ep, cfg, session)
+        # Verified confidential: NDA material may go to this model (and to a `CK_CONFIDENTIAL` engine).
+        verified = is_verified_confidential_session(cfg.ck_confidential, ep)
+        if session.confidential and not verified:
+            # Sticky: NDA material is in this history; switching providers must not send it to the cloud.
+            yield {"type": "error", "error": confidential_session_refusal(ep.provider_name)}
+            return
+        ck_prefix = mcp_tool_prefix(cfg.ck_server_name or "context-kernel")
         ws = (workspace_override or session.workspace or cfg.workspace_dir or self.default_workspace).strip()
         ws_path = Path(ws).expanduser()
         if not session.workspace:
             session.workspace = str(ws_path)
         if session.title == "Nueva sesión" and user_message.strip():
             session.title = user_message.strip().splitlines()[0][:56]
+        session.model = ep.model or session.model
 
-        user_rec: dict[str, Any] = {"role": "user", "content": user_message}
+        user_rec: dict[str, Any] = stamp_message({"role": "user", "content": user_message})
         if images:
             user_rec["images"] = images
         session.messages.append(user_rec)
         self.sessions.save_session(session)
 
-        tools, mcp_warnings = await self.collect_tools()
         strict: Optional[StrictHarness] = None
+
+        def save() -> None:
+            if strict is not None:
+                st = strict.state_for(session_id)
+                if st is not None:
+                    session.governance = {
+                        "phase": st.phase,
+                        "plan_summary": st.plan_summary or "",
+                        "scope_files": list(st.scope_files),
+                        "citations": list(st.citations),
+                        "verified_passed": bool(st.verified_passed),
+                        "registered_notes": list(st.registered_notes),
+                    }
+            self.sessions.save_session(session)
+
+        def absorb(text: str, *, from_ck: bool, server_confidential: bool = False) -> None:
+            """Mark the session confidential (sticky) when NDA material or a `[confidencial]` refusal enters it."""
+            if session.confidential:
+                return
+            if has_confidential_mark(text) or (from_ck and (cfg.ck_confidential or server_confidential)):
+                session.confidential = True
+
+        def injected(texts: list[str], *, from_ck: bool, at: Optional[float] = None) -> list[dict[str, Any]]:
+            for t in texts:
+                absorb(t, from_ck=from_ck)
+            return [stamp_message(m, at) for m in strict.render_injected(texts)]  # type: ignore[union-attr]
+
+        # Light mode's `[confidencial]` lock: set by a Context Kernel result carrying the mark, for this turn only.
+        light_lock: Optional[str] = None
+
+        async def call_mcp(name: str, args: dict[str, Any]) -> tuple[bool, str]:
+            # A server started as a confidential engine (`CK_CONFIDENTIAL` in its env) serves NDA projects: only a
+            # verified confidential session may call it, whatever the engine's own client allowlist says.
+            target = self.mcp.resolve_tool_target(name)
+            if target is not None and not verified and self.mcp.server_is_confidential(target[0]):
+                return False, mcp_confidential_refusal(target[0])
+            return await self.mcp.call_tool(name, args)
+
+        tools, mcp_warnings = await self.collect_tools()
         if cfg.strict_mode:
-            strict = self.strict_for(cfg, ep.base_url)
+            strict = self.strict_for(cfg, ep)
             tool_names = {str((t.get("function") or {}).get("name") or "") for t in tools if isinstance(t, dict)}
             if strict.cfg.require_context and strict.cfg.context_tool not in tool_names:
                 yield {
@@ -1133,11 +1215,12 @@ class AgentHarness:
             strict_text = strict.system_prompt(session_id, str(ws_path))
             if strict_text:
                 system_prompt = f"{system_prompt}\n\n{strict_text}"
-            start = await strict.begin_turn(session_id, str(ws_path), user_message, self.mcp.call_tool)
+            start = await strict.begin_turn(session_id, str(ws_path), user_message, call_mcp)
             # The context precedes the user's request, as reference material: the request stays last.
             at = len(session.messages) - 1
-            session.messages[at:at] = strict.render_injected(start.injected)
-            self.sessions.save_session(session)
+            # Stamped with the request's time: they sit before it in the history.
+            session.messages[at:at] = injected(start.injected, from_ck=True, at=user_rec["timestamp"])
+            save()
             for ev in start.events:
                 yield ev
         yield {
@@ -1177,8 +1260,8 @@ class AgentHarness:
                             yield {"type": "error", "error": "Presupuesto del modo estricto agotado en este turno."}
                             break
                         if notice:
-                            session.messages.extend(strict.render_injected([notice]))
-                            self.sessions.save_session(session)
+                            session.messages.extend(injected([notice], from_ck=False))
+                            save()
                             yield {"type": "info", "message": notice}
 
                     yield {"type": "step_start", "step": step, "max_steps": cfg.max_steps}
@@ -1252,10 +1335,10 @@ class AgentHarness:
                         "decode_tps": round(last_tps, 2),
                     }
 
-                    assistant_msg: dict[str, Any] = {
+                    assistant_msg: dict[str, Any] = stamp_message({
                         "role": "assistant",
                         "content": step_res.get("content") or "",
-                    }
+                    })
                     if step_res.get("reasoning"):
                         assistant_msg["reasoning"] = step_res["reasoning"]
                     tool_calls = step_res.get("tool_calls") or []
@@ -1263,7 +1346,7 @@ class AgentHarness:
                         assistant_msg["tool_calls"] = tool_calls
 
                     session.messages.append(assistant_msg)
-                    self.sessions.save_session(session)
+                    save()
 
                     if abort_ev.is_set():
                         yield {"type": "error", "error": "Ejecución detenida por el usuario."}
@@ -1273,8 +1356,8 @@ class AgentHarness:
                         # The stop gate keeps an unfinished change open a bounded number of times.
                         steer = strict.on_stop(session_id) if strict is not None else None
                         if steer:
-                            session.messages.extend(strict.render_injected([steer]))  # type: ignore[union-attr]
-                            self.sessions.save_session(session)
+                            session.messages.extend(injected([steer], from_ck=False))
+                            save()
                             yield {"type": "info", "message": steer}
                             continue
                         break
@@ -1294,6 +1377,9 @@ class AgentHarness:
                         strict_denial: Optional[str] = None
                         if strict is not None and fn_name in offered_tools:
                             parsed_args, strict_denial = strict.prepare_call(session_id, fn_name, parsed_args, tc_id)
+                        elif strict is None and light_lock is not None:
+                            # Light mode after `[confidencial]`: only read-only engine tools until the next turn.
+                            strict_denial = confidential_lock_denial(fn_name, ck_prefix, light_lock)
 
                         yield {
                             "type": "tool_call",
@@ -1493,10 +1579,18 @@ class AgentHarness:
                                         {"path": bres.screenshot_path, "url": bres.screenshot_url, "mime": "image/png"}
                                     ]
                             else:
-                                ok, output = await self.mcp.call_tool(fn_name, parsed_args)
+                                ok, output = await call_mcp(fn_name, parsed_args)
 
                         if strict is not None and fn_name in offered_tools:
                             output = strict.after_call(session_id, fn_name, parsed_args, tc_id, ok, output)
+
+                        ck_target = self.mcp.resolve_tool_target(fn_name)
+                        server_confidential = ck_target is not None and self.mcp.server_is_confidential(ck_target[0])
+                        from_ck = fn_name.startswith(ck_prefix) or server_confidential
+                        if from_ck and strict_denial is None:
+                            absorb(output, from_ck=True, server_confidential=server_confidential)
+                            if strict is None and light_lock is None and not verified and has_confidential_mark(output):
+                                light_lock = output.strip()
 
                         tr_event: dict[str, Any] = {
                             "type": "tool_result",
@@ -1514,19 +1608,19 @@ class AgentHarness:
                             tr_event["images"] = tool_images
                         yield tr_event
 
-                        tool_rec: dict[str, Any] = {
+                        tool_rec: dict[str, Any] = stamp_message({
                             "role": "tool",
                             "tool_call_id": tc_id,
                             "name": fn_name,
                             "ok": ok,
                             "content": output,
-                        }
+                        })
                         if screenshot_url:
                             tool_rec["screenshot_url"] = screenshot_url
                         if tool_images:
                             tool_rec["images"] = tool_images
                         session.messages.append(tool_rec)
-                        self.sessions.save_session(session)
+                        save()
                         if strict is not None:
                             yield strict.state_event(session_id)
 
@@ -1542,6 +1636,7 @@ class AgentHarness:
         finally:
             self.permissions.cancel_session(session_id)
             self._abort_events.pop(session_id, None)
+            save()
 
         yield {
             "type": "done",
@@ -1626,6 +1721,11 @@ class AgentHarness:
         ep = self.resolve_endpoint(endpoint_info)
         if not ep.ready or not ep.base_url:
             raise RuntimeError(ep.reason or "No hay endpoint LLM disponible para compactar.")
+        cfg = self.get_config()
+        ep = self.session_endpoint(ep, cfg, session)
+        if session.confidential and not is_verified_confidential_session(cfg.ck_confidential, ep):
+            # The transcript would go to a model that isn't a verified local one.
+            raise RuntimeError(confidential_session_refusal(ep.provider_name))
 
         compact_prompt = self.prompts.get_prompt("compaction").content
         transcript_lines: list[str] = []
@@ -1641,9 +1741,9 @@ class AgentHarness:
             raise RuntimeError("El modelo devolvió un resumen vacío al compactar.")
 
         session.messages = [
-            {
+            stamp_message({
                 "role": "assistant",
                 "content": f"## Resumen de sesión compactada\n\n{summary.strip()}",
-            }
+            })
         ]
         return self.sessions.save_session(session)

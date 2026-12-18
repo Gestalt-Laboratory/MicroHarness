@@ -127,9 +127,9 @@ export function StrictOptions({ config, onChange }: { config: AgentConfig; onCha
           <label>Servidor MCP de Context Kernel</label>
           <input className="input mono" value={cfg.ck_server_name ?? 'context-kernel'} onChange={(e) => set({ ck_server_name: e.target.value })} />
         </div>
-        <label className="toggle-row" title="Sólo cuenta con un modelo en este equipo (loopback): con uno remoto la sesión nunca es confidencial">
+        <label className="toggle-row" title="Sólo cuenta con un modelo local verificado: una URL loopback de un proveedor marcado «motor local, no un proxy» o el router de OmniLLm (127.0.0.1:7870, que recibe X-OmniLLm-Confidencial: 1). Con cualquier otro la sesión nunca es confidencial">
           <input type="checkbox" checked={!!cfg.ck_confidential} onChange={(e) => set({ ck_confidential: e.target.checked })} />
-          <span>Sesión confidencial (NDA): sólo con un modelo local</span>
+          <span>Sesión confidencial (NDA): sólo con un modelo local verificado</span>
         </label>
         <div className="field" style={{ gridColumn: '1 / -1' }}>
           <label>Alcance máximo que un plan puede editar (una ruta por línea; vacío = lo decide el plan)</label>

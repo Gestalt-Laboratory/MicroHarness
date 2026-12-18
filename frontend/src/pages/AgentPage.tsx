@@ -97,6 +97,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
     api_key: '',
     model: '',
     api_format: null,
+    local_engine: false,
   })
   const [providerKeyMask, setProviderKeyMask] = useState('')
   const [discoveredModelsByProvider, setDiscoveredModelsByProvider] = useState<Record<string, string[]>>({})
@@ -199,6 +200,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
       api_key: '',
       model: uCfg?.model ?? pMeta?.default_model ?? '',
       api_format: uCfg?.api_format ?? pMeta?.api_format ?? 'openai',
+      local_engine: !!uCfg?.local_engine,
     })
     setProviderKeyMask(uCfg?.api_key || '')
     setPrompts(pr)
@@ -227,6 +229,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
       api_key: '',
       model: existing?.model || '',
       api_format: existing?.api_format || p.api_format,
+      local_engine: !!existing?.local_engine,
     })
     setProviderKeyMask(existing?.api_key || '')
   }
@@ -1525,6 +1528,17 @@ export const AgentPage: React.FC<AgentPageProps> = ({
                     <option value="anthropic">Anthropic Claude (/v1/messages)</option>
                   </select>
                 </div>
+                <label
+                  className="toggle-row"
+                  title="Márcalo sólo si la URL es el propio motor de inferencia en este equipo (llama.cpp, vLLM, Ollama…), no un proxy como LiteLLM que pueda reenviar a la nube. Sin esto una sesión confidencial (NDA) sólo acepta el router de OmniLLm."
+                >
+                  <input
+                    type="checkbox"
+                    checked={!!providerForm.local_engine}
+                    onChange={(e) => setProviderForm((p) => ({ ...p, local_engine: e.target.checked }))}
+                  />
+                  <span>El endpoint es un motor local, no un proxy (válido para sesiones confidenciales)</span>
+                </label>
               </div>
             </div>
           )}

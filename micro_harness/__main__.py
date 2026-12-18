@@ -51,6 +51,19 @@ def resolve_frontend_dist() -> Path:
     return Path(__file__).resolve().parents[1] / "frontend" / "dist"
 
 
+# Routes only this machine may use when the UI is exposed on the LAN (with MICROHARNESS_LAN_TOKEN): they start MCP
+# servers, browse the disk, or set commands, paths and URLs (`PUT /api/agent/config`: strict_checks, ck_repo_dir,
+# ck_hub_url, strict_audit_log, provider URLs; trusting a workspace loads its instructions and skills).
+# A `METHOD /prefix` entry restricts only that method: the LAN UI can still read the settings.
+LAN_RESTRICTED_PREFIXES: tuple[str, ...] = (
+    "/api/agent/mcp",
+    "/api/fs/browse",
+    "/api/ck/specs-draft",
+    "PUT /api/agent/config",
+    "POST /api/agent/workspace/trust",
+)
+
+
 def build_standalone_app(
     agent_dir: Path,
     workspace: Path,
@@ -98,7 +111,7 @@ def build_standalone_app(
         env_var="MICROHARNESS_ALLOWED_HOSTS",
         origins_env_var="MICROHARNESS_ALLOWED_ORIGINS",
         auth_token_env_var="MICROHARNESS_LAN_TOKEN",
-        lan_restricted_prefixes=("/api/agent/mcp", "/api/fs/browse", "/api/ck/specs-draft"),
+        lan_restricted_prefixes=LAN_RESTRICTED_PREFIXES,
     )
 
     @app.get("/api/app/mode")

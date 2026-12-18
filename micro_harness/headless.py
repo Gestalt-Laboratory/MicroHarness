@@ -145,7 +145,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-tool-output-chars", type=int, default=0, help="recorte de salidas del modo estricto")
     p.add_argument("--ck-server-name", default="context-kernel", help="servidor MCP del motor")
     p.add_argument("--confidential", action="store_true",
-                   help="sesión confidencial de Context Kernel (sólo vale con un modelo en loopback)")
+                   help="sesión confidencial de Context Kernel (sólo vale con un modelo local verificado: "
+                        "--local-engine o el router de OmniLLm en 127.0.0.1:7870)")
+    p.add_argument("--local-engine", action="store_true",
+                   help="el endpoint es un motor local, no un proxy (necesario para --confidential salvo con el "
+                        "router de OmniLLm)")
     p.add_argument("--max-steps", type=int, default=20)
     p.add_argument("--max-tokens", type=int, default=8192, help="salida máxima por petición")
     p.add_argument("--temperature", type=float, default=0.3)
@@ -230,6 +234,7 @@ async def run_headless(args: argparse.Namespace, out: IO[str], stdin: Optional[I
         cfg.base_url_override = args.base_url.strip().rstrip("/")
         cfg.model_override = args.model
         cfg.api_key_override = api_key
+        cfg.base_url_override_local_engine = bool(args.local_engine)
         cfg.trusted_workspaces = [*cfg.trusted_workspaces, str(ws)]
         cfg.strict_mode = bool(args.strict)
         cfg.strict_turn_mode = args.turn_mode
@@ -252,6 +257,7 @@ async def run_headless(args: argparse.Namespace, out: IO[str], stdin: Optional[I
             api_format=args.api_format,
             provider_id="custom",
             provider_name="Endpoint personalizado",
+            local_engine=bool(args.local_engine),
         )
         session = harness.sessions.create_session(title="Headless", workspace=str(ws))
         async for ev in harness.run_turn(

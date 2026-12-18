@@ -6,14 +6,18 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import threading
+from collections import deque
 from pathlib import Path
 from typing import Any, Literal, Mapping, Optional
 
 import httpx
 from pydantic import BaseModel, Field
 
+from micro_harness.context_kernel import CONFIDENTIAL_MARK, env_is_confidential
 from micro_harness.secrets import (
     CLEAR_SECRET_SENTINEL,
     SecretStore,
@@ -55,6 +59,31 @@ MCP_SAFE_ENV_KEYS = frozenset(
 )
 
 
+DEFAULT_TIMEOUT_S = 20.0
+# Context Kernel's engine is started for each call and checks (and, the first time, builds) its index before it
+# answers: a large vault takes well over 20 s on the first call (vc-platform ~21 s with `hash`, more with a semantic
+# embedder). A server with this name that keeps the generic default gets this one instead.
+CONTEXT_KERNEL_SERVER = "context-kernel"
+CONTEXT_KERNEL_TIMEOUT_S = 120.0
+# Last bytes of a stdio server's stderr kept for error messages (the rest is drained and dropped).
+STDERR_TAIL_BYTES = 4096
+
+
+def effective_timeout(server: "MCPServerConfig") -> float:
+    timeout = float(server.timeout_s or DEFAULT_TIMEOUT_S)
+    if server.name == CONTEXT_KERNEL_SERVER and timeout == DEFAULT_TIMEOUT_S:
+        timeout = CONTEXT_KERNEL_TIMEOUT_S
+    return max(2.0, timeout)
+
+
+def mcp_confidential_refusal(server_name: str) -> str:
+    return (
+        f"{CONFIDENTIAL_MARK} El servidor MCP «{server_name}» es un motor confidencial de Context Kernel "
+        "(CK_CONFIDENTIAL) y esta sesión no es confidencial con un modelo local verificado: no se le llama. Activa "
+        "«Sesión confidencial» con un motor local declarado como tal (o el router de OmniLLm) o usa el motor normal."
+    )
+
+
 class MCPServerConfig(BaseModel):
     name: str
     transport: Literal["stdio", "http"] = "stdio"
@@ -68,7 +97,7 @@ class MCPServerConfig(BaseModel):
     inherit_env_keys: list[str] = Field(default_factory=list)
     url: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
-    timeout_s: float = 20.0
+    timeout_s: float = DEFAULT_TIMEOUT_S
 
 
 def build_mcp_env(
@@ -139,10 +168,42 @@ def _read_jsonrpc_message(stdout_pipe: Any, expected_id: int) -> dict[str, Any]:
             return msg
 
 
+def _kill_process_tree(proc: subprocess.Popen, force: bool = False) -> None:
+    """Stop a stdio server and its children (`uv run` → venv launcher → Python): its process group on POSIX,
+    `taskkill /T` on Windows (as `HubService.stop` does)."""
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/pid", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _drain(pipe: Any, tail: deque) -> None:
+    """Read a pipe to its end keeping only its last bytes: a full, unread stderr pipe blocks the server."""
+    try:
+        for chunk in iter(lambda: pipe.read1(1024) if hasattr(pipe, "read1") else pipe.read(1024), b""):
+            tail.extend(chunk)
+    except Exception:
+        pass
+
+
 def _stdio_exchange_sync(
     server: MCPServerConfig,
     method: str,
     params: Optional[dict[str, Any]] = None,
+    timeout_s: Optional[float] = None,
 ) -> dict[str, Any]:
     cmd = (server.command or "").strip()
     if not cmd:
@@ -160,10 +221,26 @@ def _stdio_exchange_sync(
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        # Its own process group, so a timeout or the end of the call stops the server's children too.
+        popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(argv, **popen_kwargs)
     assert proc.stdin is not None
     assert proc.stdout is not None
+    stderr_tail: deque = deque(maxlen=STDERR_TAIL_BYTES)
+    drainer = threading.Thread(target=_drain, args=(proc.stderr, stderr_tail), daemon=True)
+    drainer.start()
+    timed_out = threading.Event()
+
+    def on_timeout() -> None:
+        timed_out.set()
+        _kill_process_tree(proc, force=True)
+
+    timeout = effective_timeout(server) if timeout_s is None else timeout_s
+    watchdog = threading.Timer(timeout, on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
 
     def send(payload: dict[str, Any]) -> None:
         data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
@@ -171,43 +248,61 @@ def _stdio_exchange_sync(
         proc.stdin.flush()
 
     try:
-        send(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "micro-harness", "version": "1.0.0"},
-                },
-            }
-        )
-        init_resp = _read_jsonrpc_message(proc.stdout, 1)
-        if "error" in init_resp:
-            raise RuntimeError(f"MCP initialize error: {init_resp['error']}")
+        try:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "micro-harness", "version": "1.0.0"},
+                    },
+                }
+            )
+            init_resp = _read_jsonrpc_message(proc.stdout, 1)
+            if "error" in init_resp:
+                raise RuntimeError(f"MCP initialize error: {init_resp['error']}")
 
-        send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
-        req: dict[str, Any] = {"jsonrpc": "2.0", "id": 2, "method": method}
-        if params is not None:
-            req["params"] = params
-        send(req)
+            send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+            req: dict[str, Any] = {"jsonrpc": "2.0", "id": 2, "method": method}
+            if params is not None:
+                req["params"] = params
+            send(req)
 
-        resp = _read_jsonrpc_message(proc.stdout, 2)
+            resp = _read_jsonrpc_message(proc.stdout, 2)
+        except (RuntimeError, OSError, ValueError) as exc:
+            if timed_out.is_set():
+                raise TimeoutError(
+                    f"El servidor MCP `{server.name}` no respondió en {round(timeout)} s; se detuvo su proceso."
+                ) from exc
+            if isinstance(exc, RuntimeError) and str(exc).startswith("El servidor MCP cerró stdout"):
+                detail = bytes(stderr_tail).decode("utf-8", errors="replace").strip()
+                if detail:
+                    raise RuntimeError(f"{exc} stderr: {detail[-800:]}") from exc
+            raise
         if "error" in resp:
             raise RuntimeError(f"MCP `{method}` error: {resp['error']}")
         return resp.get("result") or {}
     finally:
+        watchdog.cancel()
         try:
             proc.stdin.close()
         except Exception:
             pass
+        _kill_process_tree(proc)
         try:
-            proc.terminate()
             proc.wait(timeout=1.5)
         except Exception:
+            _kill_process_tree(proc, force=True)
             try:
-                proc.kill()
+                proc.wait(timeout=1.5)
+            except Exception:
+                pass
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                pipe.close()  # type: ignore[union-attr]
             except Exception:
                 pass
 
@@ -434,6 +529,12 @@ class MCPManager:
             self._servers = [s.model_copy(deep=True) for s in servers]
             self._tool_map.clear()
 
+    def server_is_confidential(self, server_name: str) -> bool:
+        """Whether this server's configured env starts it as a confidential engine (`CK_CONFIDENTIAL` truthy)."""
+        with self._lock:
+            srv = next((s for s in self._servers if s.name == server_name), None)
+        return srv is not None and env_is_confidential(srv.env)
+
     def clear_tool_map(self) -> None:
         with self._lock:
             self._tool_map.clear()
@@ -450,10 +551,9 @@ class MCPManager:
     ) -> dict[str, Any]:
         if server.transport == "http":
             return await _http_exchange(server, method, params)
-        return await asyncio.wait_for(
-            asyncio.to_thread(_stdio_exchange_sync, server, method, params),
-            timeout=max(2.0, float(server.timeout_s or 20.0)),
-        )
+        # The exchange enforces its own timeout and kills the server's process tree when it fires: cancelling
+        # the awaiting task alone would leave the thread blocked on stdout and the server running.
+        return await asyncio.to_thread(_stdio_exchange_sync, server, method, params)
 
     async def list_server_tools(self, server: MCPServerConfig) -> list[DiscoveredMCPTool]:
         res = await self._rpc(server, "tools/list", {})

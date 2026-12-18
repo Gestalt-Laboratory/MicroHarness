@@ -29,6 +29,9 @@ class ProviderUserConfig(BaseModel):
     api_key: str = ""
     model: str = ""
     api_format: Optional[Literal["openai", "anthropic"]] = None
+    # El endpoint es un motor local, no un proxy: sólo entonces una URL loopback cuenta como modelo local verificado
+    # para una sesión confidencial (NDA). Un proxy local (LiteLLM, el router de OmniLLm) puede reenviar a la nube.
+    local_engine: bool = False
 
 
 PROVIDER_CATALOG: list[AIProviderInfo] = [

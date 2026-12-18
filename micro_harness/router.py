@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from micro_harness.browser import BROWSER_TOOL_SCHEMA
-from micro_harness.engine import AgentConfig, AgentHarness, EndpointInfo
+from micro_harness.engine import AgentConfig, AgentHarness, EndpointInfo, audit_log_path_error
 from micro_harness.mcp_client import MCPServerConfig
 from micro_harness.permissions import PermissionDecision
 from micro_harness.providers import (
@@ -205,6 +205,10 @@ def create_agent_router(
 
     @router.put("/config")
     async def update_config(cfg: AgentConfig) -> AgentConfig:
+        # Over the API the audit log stays inside the workspace (the headless runner and tests may set any path).
+        audit_error = audit_log_path_error(cfg.strict_audit_log)
+        if audit_error:
+            raise HTTPException(status_code=400, detail=audit_error)
         harness.save_config(cfg)
         return harness.get_config_masked()
 

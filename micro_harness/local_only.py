@@ -9,6 +9,7 @@ token is required and dangerous local administration paths from remote hosts are
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import os
 from http.cookies import SimpleCookie
 from typing import Any, Awaitable, Callable, Iterable, MutableMapping, Optional
@@ -71,9 +72,21 @@ def parse_origin(value: str) -> tuple[str, str, Optional[int]]:
 
 
 def is_loopback_host(host: str) -> bool:
-    """Return True when *host* resolves purely to loopback."""
+    """Return True when *host* is a loopback literal: `localhost`, an IPv4 in 127.0.0.0/8 or `::1`.
+
+    Accepts a bare host, `host:port`, a bracketed IPv6 (`[::1]:8080`) or an origin URL. A name that merely starts
+    with `127.` (`127.evil.example`) is a DNS name anyone can point anywhere, so it is not loopback.
+    """
     clean = host_name(host)
-    return clean in LOCAL_HOSTS or clean.startswith("127.")
+    if not clean:
+        # `host_name` can't parse a bare IPv6 without brackets (`::1`): try the raw value as an address.
+        clean = (host or "").strip().strip("[]").lower()
+    if clean == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(clean.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
 
 
 def hosts_from_env(var_name: str) -> list[str]:
@@ -136,6 +149,14 @@ def _selected_ws_subprotocol(headers: dict[str, str]) -> Optional[bytes]:
         if low.startswith("bearer.") or low.startswith("omnillm-token."):
             return clean.encode("ascii", errors="ignore")
     return None
+
+
+def _restricted(rule: str, method: str, path: str) -> bool:
+    """Whether a LAN-restricted rule covers this request: a path prefix (every method) or `METHOD /prefix`."""
+    verb, sep, prefix = rule.partition(" ")
+    if not sep:
+        return path.startswith(rule)
+    return method == verb.upper() and path.startswith(prefix.strip())
 
 
 class LocalOnlyMiddleware:
@@ -299,7 +320,8 @@ class LocalOnlyMiddleware:
                 return
 
         if expected_token and self._is_remote_client(scope) and self._lan_restricted_prefixes:
-            if any(path.startswith(pref) for pref in self._lan_restricted_prefixes):
+            method = str(scope.get("method") or "").upper()
+            if any(_restricted(rule, method, path) for rule in self._lan_restricted_prefixes):
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                     return

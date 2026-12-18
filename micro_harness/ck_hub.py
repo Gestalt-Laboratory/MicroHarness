@@ -122,7 +122,8 @@ def is_local_request(request: Request) -> bool:
     if not is_loopback_host(host):
         return False
     client = request.client.host if request.client else ""
-    return client in ("", "testclient", "localhost", "::1") or client.startswith("127.")
+    # A request without a client address (a misconfigured proxy, a raw ASGI call) is not known to be local.
+    return client == "testclient" or (bool(client) and is_loopback_host(client))
 
 
 # --- Per-chat selections ----------------------------------------------------------------------------------------
@@ -161,6 +162,39 @@ def _unique(values: list[Any], pattern: re.Pattern[str]) -> list[str]:
 
 
 # --- The hub service --------------------------------------------------------------------------------------------
+
+
+# What `ck-hub serve` inherits from MicroHarness: system and locale basics, uv's own settings and Context Kernel's
+# `CK_*` (hub database, LLM for the ingest...). Never MicroHarness's or OmniLLm's tokens nor other cloud API keys (only `HUB_CLOUD_KEYS`), and never
+# a global `CK_CONFIDENTIAL`: each engine or ingest the hub starts takes its mode from its project (ecosistema.md §4).
+HUB_ENV_KEYS = frozenset(
+    {
+        "PATH", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT",
+        "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+        "TMPDIR", "USER", "USERNAME", "LOGNAME", "SHELL", "TERM", "LANG", "LANGUAGE", "TZ", "SSL_CERT_FILE",
+        "SSL_CERT_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+    }
+)
+# Embedding and ingest keys a normal project may use through the hub (reindex with cloud embeddings, `ck-ingest
+# --llm`): Context Kernel itself refuses them for confidential projects. The same set OmniLLm leaves to its hub.
+HUB_CLOUD_KEYS = frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+                            "DEEPSEEK_API_KEY"})
+HUB_ENV_PREFIXES: tuple[str, ...] = ("LC_", "UV_", "CK_")
+HUB_ENV_DROPPED = frozenset({"CK_CONFIDENTIAL"})
+
+
+def hub_service_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The scrubbed environment `ck-hub serve` is started with."""
+    source = os.environ if env is None else env
+    out: dict[str, str] = {}
+    for key, value in source.items():
+        upper = str(key).upper()
+        if upper in HUB_ENV_DROPPED:
+            continue
+        if upper in HUB_ENV_KEYS or upper in HUB_CLOUD_KEYS or upper.startswith(HUB_ENV_PREFIXES):
+            out[str(key)] = str(value)
+    return out
 
 
 def hub_service_command(hub_url: str, repo_dir: str, env: Mapping[str, str] | None = None) -> list[str]:
@@ -228,7 +262,12 @@ class HubService:
             if self.child is None or self.child.poll() is not None:
                 cmd = hub_service_command(self.hub_url, self.repo_dir)
                 try:
-                    kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+                    kwargs: dict[str, Any] = {
+                        "stdin": subprocess.DEVNULL,
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL,
+                        "env": hub_service_env(),
+                    }
                     if sys.platform == "win32":
                         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                     else:
@@ -639,10 +678,10 @@ def confidential_checker(get_config: Callable[[], Any], get_endpoint: Callable[[
     def check() -> bool:
         cfg = get_config()
         try:
-            base_url = get_endpoint().base_url
+            endpoint = get_endpoint()
         except Exception:
-            base_url = ""
-        return is_verified_confidential_session(bool(getattr(cfg, "ck_confidential", False)), base_url)
+            endpoint = None
+        return is_verified_confidential_session(bool(getattr(cfg, "ck_confidential", False)), endpoint)
 
     return check
 
@@ -675,7 +714,8 @@ def create_context_kernel_router(harness: Any, endpoint_provider: Callable[[], A
     hub.ensure = ensure  # type: ignore[method-assign]
 
     def resolved():
-        return harness.resolve_endpoint(endpoint_provider())
+        # A confidential session's requests to OmniLLm's router carry `X-OmniLLm-Confidencial: 1` (spec drafts too).
+        return harness.session_endpoint(harness.resolve_endpoint(endpoint_provider()), harness.get_config())
 
     async def complete(system: str, user: str, max_tokens: int) -> tuple[str, str]:
         ep = resolved()
