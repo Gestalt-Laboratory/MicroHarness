@@ -676,6 +676,59 @@ async def _body(request: Request) -> Any:
         return None
 
 
+def project_for_workspace(workspace: str, projects: list[dict[str, Any]]) -> str:
+    """The project whose repository holds *workspace* (the deepest, if they nest), or ""."""
+    if not workspace:
+        return ""
+
+    def norm(path: str) -> str:
+        return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+
+    ws = norm(workspace)
+    best, depth = "", -1
+    for project in projects:
+        pid, repo = str(project.get("project_id") or ""), str(project.get("repo_path") or "")
+        if not pid or not repo or not PROJECT_ID.match(pid):
+            continue
+        root = norm(repo)
+        if (ws == root or ws.startswith(root.rstrip(os.sep) + os.sep)) and len(root) > depth:
+            best, depth = pid, len(root)
+    return best
+
+
+class SessionProjects:
+    """Which Context Kernel project a chat works on, for OmniLLm's usage ledger (`X-OmniLLm-Project`): the one chosen
+    in the chat when it is just one, else the project whose repository holds its workspace. The hub's project list is
+    kept `TTL_S` seconds; with the hub down there is no project, never an error."""
+
+    TTL_S = 60.0
+
+    def __init__(self, hub: "HubService", projects_file: Callable[[], str]) -> None:
+        self.hub = hub
+        self.projects_file = projects_file
+        self._cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+
+    async def _projects(self) -> list[dict[str, Any]]:
+        stamp, items = self._cache
+        if time.monotonic() - stamp < self.TTL_S:
+            return items
+        try:
+            async with self.hub.client(timeout=3.0) as c:
+                res = await c.get("/api/projects")
+            data = res.json() if res.status_code < 400 else {}
+            items = list(data.get("items") or data.get("projects") or [])
+        except Exception:  # noqa: BLE001 - no hub, no label
+            items = []
+        self._cache = (time.monotonic(), items)
+        return items
+
+    async def resolve(self, session_id: str, workspace: str) -> str:
+        chosen = selection_of(self.projects_file(), session_id) if SESSION_ID.match(session_id or "") else []
+        if len(chosen) == 1:
+            return chosen[0]
+        return project_for_workspace(workspace, await self._projects())
+
+
 def confidential_checker(get_config: Callable[[], Any], get_endpoint: Callable[[], Any]) -> Callable[[], bool]:
     """Whether this MicroHarness runs a confidential session: Context Kernel confidential on and a verified local model."""
 
@@ -731,6 +784,8 @@ def create_context_kernel_router(harness: Any, endpoint_provider: Callable[[], A
     def workspace_of(session_id: str) -> Optional[str]:
         sess = harness.sessions.get_session(session_id)
         return (sess.workspace or None) if sess else None
+
+    harness.project_resolver = SessionProjects(hub, lambda: chat_projects_file(dict(os.environ))).resolve
 
     router = create_ck_hub_router(
         hub,

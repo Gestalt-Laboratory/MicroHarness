@@ -26,6 +26,7 @@ from micro_harness.context_kernel import (
     has_confidential_mark,
     is_verified_confidential_session,
     with_confidential_header,
+    with_project_header,
 )
 from micro_harness.mcp_client import MCPManager, mcp_confidential_refusal
 from micro_harness.permissions import (
@@ -212,6 +213,17 @@ class AgentHarness:
         self._session_allowed_tools: dict[str, set[str]] = {}
         self._strict: Optional[StrictHarness] = None
         self._strict_key: Optional[str] = None
+        # Which Context Kernel project a session works on (`ck_hub.SessionProjects`), for OmniLLm's usage ledger.
+        self.project_resolver: Optional[Callable[[str, str], Awaitable[str]]] = None
+
+    async def session_project(self, session_id: str, workspace: str) -> str:
+        """The project this session works on, or "" (no resolver, the hub down or slow: never delays a turn long)."""
+        if self.project_resolver is None:
+            return ""
+        try:
+            return await asyncio.wait_for(self.project_resolver(session_id, workspace), timeout=3.0)
+        except Exception:  # noqa: BLE001 - only a label for the usage ledger
+            return ""
 
     @staticmethod
     def session_endpoint(ep: EndpointInfo, cfg: AgentConfig, session: Optional[AgentSession] = None) -> EndpointInfo:
@@ -1237,6 +1249,7 @@ class AgentHarness:
             return
         ck_prefix = mcp_tool_prefix(cfg.ck_server_name or "context-kernel")
         ws = (workspace_override or session.workspace or cfg.workspace_dir or self.default_workspace).strip()
+        ep = with_project_header(ep, await self.session_project(session_id, ws))
         ws_path = Path(ws).expanduser()
         if not session.workspace:
             session.workspace = str(ws_path)
@@ -1832,6 +1845,7 @@ class AgentHarness:
             raise RuntimeError(ep.reason or "No hay endpoint LLM disponible para compactar.")
         cfg = self.get_config()
         ep = self.session_endpoint(ep, cfg, session)
+        ep = with_project_header(ep, await self.session_project(session_id, session.workspace or ""))
         if session.confidential:
             await verify_remote_router(ep)
         if session.confidential and not is_verified_confidential_session(cfg.ck_confidential, ep):

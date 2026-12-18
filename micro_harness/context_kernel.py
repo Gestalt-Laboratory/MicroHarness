@@ -85,6 +85,9 @@ def is_loopback_endpoint(base_url: str) -> bool:
 # any backend that isn't private (§3): no automatic fallback to the cloud.
 OMNILLM_ROUTER_PORT = 7870
 CONFIDENTIAL_HEADER = "X-OmniLLm-Confidencial"
+# The project a request is for, for OmniLLm's usage ledger (tokens and cost per project). Sent only to OmniLLm's
+# routers: a third-party API never learns a project's name.
+PROJECT_HEADER = "X-OmniLLm-Project"
 # OmniLLm lets its router listen on another port: these name it (comma separated; `omnillm_router_ports` in the
 # settings too, which only this machine can change). 7870, its default, always counts.
 ROUTER_PORTS_ENV = "MICROHARNESS_OMNILLM_ROUTER_PORTS"
@@ -256,6 +259,18 @@ def with_confidential_header(endpoint: Any) -> Any:
     if headers.get(CONFIDENTIAL_HEADER) == "1":
         return endpoint
     headers[CONFIDENTIAL_HEADER] = "1"
+    return dataclasses.replace(endpoint, extra_headers=headers)
+
+
+def with_project_header(endpoint: Any, project: str) -> Any:
+    """The endpoint with ``X-OmniLLm-Project: <project>`` when it is one of OmniLLm's routers (a copy; else, or with
+    no project, unchanged)."""
+    base_url = str(getattr(endpoint, "base_url", "") or "")
+    clean = (project or "").strip()
+    if not clean or not (is_omnillm_router_endpoint(base_url) or is_remote_router_endpoint(base_url)):
+        return endpoint
+    headers = dict(getattr(endpoint, "extra_headers", None) or {})
+    headers[PROJECT_HEADER] = clean
     return dataclasses.replace(endpoint, extra_headers=headers)
 
 
