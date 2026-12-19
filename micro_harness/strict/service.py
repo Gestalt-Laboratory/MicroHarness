@@ -10,15 +10,22 @@ Port of the dsh adapters of Context Kernel's strict harness (``phase-machine``, 
   ``before_verification``).
 - ``system_prompt`` for the static protocol, profile and requirements sections.
 - ``turn_tool_schemas`` / ``is_phase_tool`` / ``execute_phase_tool`` for ``submit_plan``, ``read_requirements``,
-  ``run_verification``, ``complete_registration``, ``decline_change`` and, only in a query turn a product left to the
-  classifier, ``start_change``.
+  ``run_verification``, ``complete_registration``, ``decline_change``, only in a query turn a product left to the
+  classifier, ``start_change`` and, only with ``allow_ask_user`` in a change turn, ``ask_user`` (ask the person and
+  end the turn; listed for the whole change turn, refused once it can't ask: it has written, asked, stopped or
+  closed).
 - ``prepare_call`` before every model tool call: fills the engine's ``workspace``/``projects`` and returns the
   denial of the gate (repeated reads, phases, scope, protected files, NDA lock, a cycle stopped after repeated
-  identical failures) or of the technical profile.
+  identical failures, a turn waiting for the person's answer after ``ask_user``) or of the technical profile.
 - ``after_call`` after it: marks the context loaded, locks the turn on a ``[confidencial]`` refusal, invalidates a
   verification (or reopens a closed cycle), deduplicates packages, adds exploration notes, truncates the output and
   writes the audit.
-- ``before_step`` (budget) and ``on_stop`` (the stop gate that keeps an unfinished change open).
+- ``extension_call_denial`` / ``extension_ran`` around a product's own tool (``HarnessExtension``), which skips the
+  gate: refused once the agent asked the person (``ask_user``), and one that writes (``tool_writes``) counts as a
+  write.
+- ``before_step`` (budget) and ``on_stop`` (the stop gate that keeps an unfinished change open, unless the agent
+  asked the person with ``ask_user``: then it checks, once, that the answer puts the question) and
+  ``unasked_question`` (the question to add to the turn's last answer if it still leaves it out).
 """
 from __future__ import annotations
 
@@ -48,6 +55,10 @@ from micro_harness.strict.guard_analysis import check_shell, check_write, extrac
 from micro_harness.strict.handoff import DEFAULT_BRIDGE_STATE_FILE, load_handoff_file, save_handoff_file
 from micro_harness.strict.paths import is_in_scope
 from micro_harness.strict.phases import (
+    ASK_USER_RULE,
+    AWAITING_DENIAL,
+    AWAITING_PHASE_TOOLS,
+    AWAITING_RULE,
     FINAL_ANSWER_RULE,
     MUTATING_TOOLS,
     REOPENED_AFTER_CLOSE,
@@ -57,6 +68,9 @@ from micro_harness.strict.phases import (
     UNCHECKED_REPORT,
     PhaseState,
     approve_plan,
+    ask_user,
+    ask_user_refusal,
+    ask_user_reminder,
     complete_registration,
     decline_change,
     invalidate_verification,
@@ -64,6 +78,7 @@ from micro_harness.strict.phases import (
     mark_context_loaded,
     normalize_citation_id,
     normalize_scope_path,
+    question_in_answer,
     record_verification_result,
     reopen_after_close,
     repeated_failure_notice,
@@ -138,6 +153,10 @@ class StrictConfig:
     # After this many failed verifications in a row with the same signature (`verification.failure_signature`) in a
     # turn, the cycle stops: no more writes, verifications or closing; the agent explains instead. 0 disables it.
     repeat_failure_limit: int = 0
+    # Offer `ask_user` in a change turn that hasn't written yet: the agent asks the person something it can't do the
+    # change without and the turn ends (the stop gate lets it), waiting for the answer, which the next turn brings (in
+    # the configured «auto», as a change). False: as before it existed.
+    allow_ask_user: bool = False
     # The checks' environment: the service's own («inherit») or only its allowlisted part («minimal»,
     # `verification.minimal_check_env`: no keys or tokens of the service reach the code under test).
     check_env: CheckEnv = "inherit"
@@ -202,6 +221,8 @@ class _Session:
     verified_report: Optional[str] = None
     decisions: dict[str, GovernanceDecision] = field(default_factory=dict)
     stop_steers: int = 0
+    # The stop gate already told the agent, after `ask_user`, to put the question in its answer (`ask_user_reminder`).
+    question_reminded: bool = False
     # Paths the product protects this turn (`HarnessExtension.strict_protected_paths`): never written by the agent's
     # file tools, never in a plan's scope, and a change to them fails the verification.
     product_protected: list[str] = field(default_factory=list)
@@ -280,6 +301,15 @@ _START_CHANGE_SCHEMA = _function_schema(
     "sigue el ciclo obligatorio: plan, cambios, verificación y cierre.",
     {"reason": {"type": "string", "description": "Qué cambio pide o acepta la persona."}},
     ["reason"],
+)
+
+_ASK_USER_SCHEMA = _function_schema(
+    "ask_user",
+    "Pregunta a la persona algo que necesitas saber para hacer el cambio y que no puedes averiguar tú (leyendo el "
+    "repositorio o el contexto). Sólo antes de cambiar ningún fichero. Después escríbele la pregunta en tu respuesta, "
+    "en lenguaje llano, y termina el turno: su respuesta llega en el turno siguiente.",
+    {"question": {"type": "string", "description": "La pregunta para la persona, en lenguaje llano."}},
+    ["question"],
 )
 
 
@@ -477,6 +507,13 @@ class StrictHarness:
             "ni hagas otro cambio en su lugar: llama a `decline_change` con el requisito y el motivo, y explícaselo al "
             "usuario (puedes proponer un cambio de requisito en `openspec/changes/`).",
         ]
+        if self.cfg.allow_ask_user:
+            lines.append(
+                "Si para hacer el cambio necesitas algo que sólo sabe la persona (no lo que puedes averiguar leyendo el "
+                "repositorio o el contexto) y aún no has cambiado ningún fichero, llama a `ask_user` con la pregunta, "
+                "escríbesela en tu respuesta en lenguaje llano y termina el turno: su respuesta llega en el turno "
+                "siguiente. Si ya has cambiado ficheros, termina el ciclo y pregunta al final, en tu respuesta."
+            )
         return "\n".join(lines)
 
     # ------------------------------------------------------------------ turn start
@@ -505,7 +542,9 @@ class StrictHarness:
 
         ``turn_mode``: the mode a product chose for this turn (``HarnessExtension.turn_mode``); None keeps the
         configured one. Only a product's «auto» offers ``start_change`` in a query the classifier decided (not one
-        marked ``/consulta``): the configured «auto» keeps today's answer, repeating the request with ``/cambio``.
+        marked ``/consulta``): the configured «auto» keeps today's answer, repeating the request with ``/cambio`` —
+        except the turn right after one that asked the person (``ask_user``): it brings the answer for the change
+        («20», «la columna B»), so it is a change unless marked ``/consulta``.
 
         ``check_command`` / ``before_verification``: the product's wrapping of this turn's checks
         (``HarnessExtension.check_command`` and ``before_verification``, bound to the session).
@@ -513,6 +552,8 @@ class StrictHarness:
         ``handoff``: whether to resume a handoff left in the workspace (``HarnessExtension.strict_handoff``); without
         it the file is neither read nor written this turn."""
         sess = self._session(session_id, workspace)
+        # The question the previous turn asked the person (`ask_user`): this turn's request is its answer.
+        answering = sess.state.awaiting_user
         fresh = _Session(workspace=workspace, state=sess.state)
         sess.__dict__.update({k: v for k, v in fresh.__dict__.items() if k not in ("state", "call_seq")})
         mode = self._turn_mode(turn_mode)
@@ -528,6 +569,17 @@ class StrictHarness:
             self._hydrate_from_handoff(sess)
         if mode == "auto" and not sess.handoff_active:
             sess.request_kind = classify_request(user_text)
+            if (
+                answering is not None
+                and turn_mode is None
+                and sess.request_kind.kind == "question"
+                and not has_question_prefix(user_text)
+            ):
+                # The configured «auto» can't turn a query into a change (`start_change` is a product's): the answer
+                # to the agent's question goes on with the change it asked about instead of being read as a query.
+                sess.request_kind = RequestClassification(
+                    kind="change", reason=f"responde a lo que preguntaste con `ask_user` («{answering[:200]}»)"
+                )
             st.read_only = sess.request_kind.kind == "question"
             sess.change_offer = turn_mode == "auto" and st.read_only and not has_question_prefix(user_text)
         self._selection(sess, session_id, user_text)
@@ -718,17 +770,43 @@ class StrictHarness:
             return "ok", budget_mod.warn_notice(context_tokens, cap)
         return "ok", ""
 
-    def on_stop(self, session_id: str) -> Optional[str]:
-        """The stop gate: a message that keeps an unfinished change open, or None to let the turn end."""
+    def on_stop(self, session_id: str, answer: Optional[str] = None) -> Optional[str]:
+        """The stop gate: a message that keeps an unfinished change open, or None to let the turn end.
+
+        ``answer``: the text the model would end the turn with. Once the agent asked the person (``ask_user``) the
+        turn may end, but if that answer leaves the question out (empty, or about something else) the gate says once
+        to write it (``ask_user_reminder``): the person only reads the answer. If it still leaves it out,
+        ``unasked_question`` gives the question for the host to add."""
+        sess = self._sessions.get(session_id)
+        if sess is not None and sess.state.awaiting_user is not None:
+            if answer is None or sess.question_reminded or question_in_answer(sess.state.awaiting_user, answer):
+                return None
+            sess.question_reminded = True
+            return ask_user_reminder(sess.state.awaiting_user)
         if not self.cfg.require_registration_before_stop:
             return None
-        sess = self._sessions.get(session_id)
         if sess is None or sess.state.read_only:
             return None
-        text = stop_steer_message(sess.state, sess.stop_steers, self.cfg.max_stop_steers, self.cfg.context_tool)
+        text = stop_steer_message(
+            sess.state,
+            sess.stop_steers,
+            self.cfg.max_stop_steers,
+            self.cfg.context_tool,
+            ask_user=self._ask_available(sess),
+        )
         if text:
             sess.stop_steers += 1
         return text
+
+    def unasked_question(self, session_id: str, answer: str) -> Optional[str]:
+        """The question the agent asked the person with ``ask_user``, when the answer ending the turn still leaves it
+        out (after ``on_stop``'s reminder): the host adds it to that answer, so the person sees what the next turn
+        waits for. None when the turn asked nothing or the answer already puts the question."""
+        sess = self._sessions.get(session_id)
+        question = sess.state.awaiting_user if sess is not None else None
+        if question is None or question_in_answer(question, answer):
+            return None
+        return question
 
     # ------------------------------------------------------------------ tool calls
 
@@ -773,9 +851,16 @@ class StrictHarness:
 
     def _phase_refusal(self, sess: _Session, tool_name: str) -> Optional[tuple[str, str]]:
         """(rule, message) when the cycle's own state refuses the call: a write, a verification or a closing in a
-        cycle stopped after repeated identical failures, or ``start_change`` where it isn't offered."""
+        cycle stopped after repeated identical failures, a write or a step of the cycle once the agent asked the person
+        (``ask_user``), ``ask_user`` where it isn't offered, or ``start_change`` where it isn't offered."""
         if sess.state.stopped is not None and (tool_name in MUTATING_TOOLS or tool_name in STOPPED_PHASE_TOOLS):
             return STOPPED_RULE, STOPPED_DENIAL
+        if sess.state.awaiting_user is not None and (tool_name in MUTATING_TOOLS or tool_name in AWAITING_PHASE_TOOLS):
+            return AWAITING_RULE, AWAITING_DENIAL
+        if tool_name == "ask_user" and self.cfg.allow_ask_user:
+            refused = ask_user_refusal(sess.state, sess.wrote)
+            if refused is not None:
+                return refused
         if tool_name == "start_change" and not self._change_available(sess):
             return START_CHANGE_RULE, (
                 "El turno ya es un cambio: sigue el ciclo."
@@ -788,6 +873,38 @@ class StrictHarness:
     def _change_available(self, sess: _Session) -> bool:
         st = sess.state
         return sess.change_offer and st.read_only and st.confidential_lock is None and not sess.wrote
+
+    def _ask_available(self, sess: _Session) -> bool:
+        """Whether the turn may ask the person with ``ask_user`` now: with ``allow_ask_user``, a change turn that
+        hasn't asked yet nor written anything (the same ``wrote`` as ``start_change``), whose cycle is neither stopped
+        nor closed."""
+        return self.cfg.allow_ask_user and ask_user_refusal(sess.state, sess.wrote) is None
+
+    def _ask_listed(self, sess: _Session) -> bool:
+        """Whether the turn's tool list carries ``ask_user``: with ``allow_ask_user``, every change turn, also once it
+        can no longer ask (then ``ask_user_refusal`` refuses the call and says why). The list doesn't change when the
+        first file is written: the tools head every request, and a change mid-turn would void the provider's prompt
+        cache."""
+        return self.cfg.allow_ask_user and not sess.state.read_only
+
+    def extension_call_denial(self, session_id: str, tool_name: str, call_id: str) -> Optional[str]:
+        """The denial of a product's own tool (``HarnessExtension``, which skips the gate) by the cycle's state, or
+        None to run it: once the agent asked the person (``ask_user``) nothing more runs in the turn, a product's tool
+        included (it could deliver or change what the question is about). Audited like the gate's denials."""
+        sess = self._sessions.get(session_id)
+        if sess is None or sess.state.awaiting_user is None:
+            return None
+        self._note_decision(sess, call_id, AWAITING_RULE, "denegado", AWAITING_DENIAL)
+        self._audit(sess, tool_name, call_id, False, AWAITING_DENIAL)
+        return AWAITING_DENIAL
+
+    def extension_ran(self, session_id: str, writes: bool) -> None:
+        """A product's own tool ran (whatever it returned). ``writes``: the product says it may change files in the
+        workspace (``HarnessExtension.tool_writes``), so it counts as a write of the turn, as the file tools do: the
+        turn can no longer ask the person (``ask_user``) nor become a change (``start_change``)."""
+        sess = self._sessions.get(session_id)
+        if sess is not None and writes:
+            sess.wrote = True
 
     def _standards_guard(self, sess: _Session, tool_name: str, args: dict[str, Any]) -> Optional[tuple[str, str]]:
         st = sess.state
@@ -925,13 +1042,14 @@ class StrictHarness:
         }
         if self.cfg.repeat_failure_limit > 0:
             event["stopped"] = st.stopped is not None
+        if self.cfg.allow_ask_user:
+            event["awaiting_user"] = st.awaiting_user
         return event
 
     # ------------------------------------------------------------------ phase tools
 
-    @staticmethod
-    def _phase_tool_names() -> tuple[str, ...]:
-        return (
+    def _phase_tool_names(self) -> tuple[str, ...]:
+        names = (
             "submit_plan",
             "read_requirements",
             "run_verification",
@@ -939,17 +1057,22 @@ class StrictHarness:
             "decline_change",
             "start_change",
         )
+        # Without `allow_ask_user`, `ask_user` is no tool of the strict mode, as before it existed.
+        return (*names, "ask_user") if self.cfg.allow_ask_user else names
 
     def is_phase_tool(self, name: str) -> bool:
         return name in self._phase_tool_names()
 
     def turn_tool_schemas(self, session_id: str) -> list[dict[str, Any]]:
         """The phase tools this session's turn offers now: ``tool_schemas`` plus ``start_change`` while a query may
-        become a change (a product's «auto» turn the classifier made a query, that hasn't written)."""
+        become a change (a product's «auto» turn the classifier made a query, that hasn't written) and, with
+        ``allow_ask_user``, ``ask_user`` in a change turn (refused once it can't ask: ``_ask_listed``)."""
         sess = self._sessions.get(session_id)
         schemas = self.tool_schemas()
         if sess is not None and self._change_available(sess):
             schemas.append(copy.deepcopy(_START_CHANGE_SCHEMA))
+        if sess is not None and self._ask_listed(sess):
+            schemas.append(copy.deepcopy(_ASK_USER_SCHEMA))
         return schemas
 
     @staticmethod
@@ -1057,7 +1180,25 @@ class StrictHarness:
             return self._decline(sess, args)
         if name == "start_change":
             return self._start_change(sess, args, call_id)
+        if name == "ask_user" and self.cfg.allow_ask_user:
+            return self._ask_user(sess, args, call_id)
         return False, f"Herramienta de fase desconocida: {name}"
+
+    def _ask_user(self, sess: _Session, args: dict[str, Any], call_id: str) -> tuple[bool, str]:
+        """Ask the person ``question``: the turn may end, and nothing that writes or moves the cycle on runs until the
+        next turn brings the answer."""
+        question = str(args.get("question") or "").strip()
+        if not question:
+            message = "Escribe en `question` la pregunta para la persona, en lenguaje llano."
+            self._note_decision(sess, call_id, ASK_USER_RULE, "rechazado", message)
+            return False, message
+        ask_user(sess.state, question[: audit_mod.MAX_REASON_CHARS])
+        sess.audit_extra[str(call_id)] = {"ask_user": {"question": question[: audit_mod.MAX_REASON_CHARS]}}
+        return True, (
+            "Pregunta anotada. Escribe ahora a la persona, en tu respuesta y en lenguaje llano, esta pregunta: "
+            f"«{question}». Después termina el turno sin hacer nada más: no cambies ficheros ni llames a más "
+            "herramientas. Su respuesta llegará en el turno siguiente."
+        )
 
     def _start_change(self, sess: _Session, args: dict[str, Any], call_id: str) -> tuple[bool, str]:
         """Turn this query into a change, from the phase a change starts in with the current settings."""

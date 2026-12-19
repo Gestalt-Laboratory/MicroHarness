@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Literal, Optional
 
@@ -45,6 +46,11 @@ class PhaseState:
     # Set (with the notice) when the verification failed the same way `repeat_failure_limit` times in a row: no
     # write, verification or closing runs for the rest of the turn, which may end without the stop gate's notice.
     stopped: Optional[str] = None
+    # Set (with the question) when the agent asked the person something it can't do the change without
+    # (`ask_user`, only with `allow_ask_user`): the turn may end — with the question in its answer: the stop gate asks
+    # for it once, then the host adds it —, and nothing that writes, plans, verifies or closes (a product's own tools
+    # included) runs until the next turn brings the answer.
+    awaiting_user: Optional[str] = None
 
     def reset(self, fresh: "PhaseState") -> None:
         """Replace every field with ``fresh``'s (the TS ``Object.assign`` of a new turn)."""
@@ -208,6 +214,84 @@ def stop_cycle(state: PhaseState, notice: str) -> None:
     state.stopped = notice
 
 
+# `ask_user` (with `allow_ask_user`): its own refusals and, once the agent asked, the denial of every tool that writes
+# (`MUTATING_TOOLS`) or moves the cycle on (`AWAITING_PHASE_TOOLS`) for the rest of the turn.
+ASK_USER_RULE = "strict:ask-user"
+AWAITING_RULE = "strict:esperando"
+AWAITING_PHASE_TOOLS: frozenset[str] = frozenset(
+    {"submit_plan", "run_verification", "complete_registration", "start_change", "ask_user"}
+)
+AWAITING_DENIAL = (
+    "[Harness] Has preguntado a la persona: termina el turno y espera su respuesta. Escríbele la pregunta en tu "
+    "respuesta, en lenguaje llano, y no hagas nada más en este turno."
+)
+
+
+def ask_user_refusal(state: PhaseState, wrote: bool) -> Optional[tuple[str, str]]:
+    """(rule, message) when this turn can't ask the person with ``ask_user``, or None when it can.
+
+    Only a change turn (not a query) that hasn't asked yet, hasn't written anything in this turn (``wrote``), and
+    whose cycle is neither stopped nor closed may ask: once something changed, the agent finishes the cycle and asks
+    at the end, in its answer."""
+    if state.awaiting_user is not None:
+        return AWAITING_RULE, AWAITING_DENIAL
+    if state.read_only:
+        return ASK_USER_RULE, (
+            "`ask_user` no hace falta en una consulta: escribe la pregunta a la persona en tu respuesta y termina el "
+            "turno."
+        )
+    if state.stopped is not None:
+        return ASK_USER_RULE, (
+            "`ask_user` no está disponible: el ciclo está parado y ya puedes terminar el turno. Explícale a la persona, "
+            "en llano, qué falla y pregúntale en tu respuesta lo que necesites."
+        )
+    if state.phase == "done":
+        return ASK_USER_RULE, (
+            "`ask_user` no está disponible: el ciclo ya está cerrado. Pregunta a la persona en tu respuesta y termina "
+            "el turno."
+        )
+    if wrote:
+        return ASK_USER_RULE, (
+            "`ask_user` no está disponible: ya has cambiado ficheros en este turno. Termina el ciclo — verifica "
+            "(`run_verification`) y cierra (`complete_registration`) — y pregunta a la persona al final, en tu "
+            "respuesta."
+        )
+    return None
+
+
+def ask_user(state: PhaseState, question: str) -> None:
+    """The agent asked the person ``question``: the turn may end, and waits for the answer (``AWAITING_DENIAL``)."""
+    state.awaiting_user = question
+
+
+# What the stop gate says about `ask_user` while the turn offers it and may still ask.
+ASK_USER_STEER = (
+    "Si de verdad no puedes seguir sin saber algo de la persona, llama a `ask_user` con la pregunta y termina."
+)
+
+
+def _plain_words(text: str) -> str:
+    """*text* as lowercase words separated by one space: no punctuation (``¿?«»``…), accents and digits kept."""
+    return " ".join(re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", text).casefold()).split())
+
+
+def question_in_answer(question: str, answer: str) -> bool:
+    """Whether the turn's answer puts the question it asked with ``ask_user`` to the person: its words, in order,
+    whatever the punctuation, case or spacing. A question without words counts as asked (nothing to look for)."""
+    wanted = _plain_words(question)
+    return not wanted or f" {wanted} " in f" {_plain_words(answer)} "
+
+
+def ask_user_reminder(question: str) -> str:
+    """The stop gate's notice, once, when the answer that would end the turn after ``ask_user`` leaves the question
+    out (empty, or about something else): the person only reads the answer."""
+    return (
+        "Tu respuesta no incluye la pregunta que le has hecho a la persona con `ask_user`, y ella sólo lee tu "
+        f"respuesta. Escríbele ahora, en lenguaje llano, esta pregunta: «{question}». Después termina el turno sin "
+        "hacer nada más."
+    )
+
+
 def record_verification_result(state: PhaseState, passed: bool) -> Optional[str]:
     if state.phase not in ("execute", "verify"):
         return f'No se puede registrar verificación desde la fase "{state.phase}".'
@@ -224,14 +308,27 @@ def reset_if_done(state: PhaseState) -> bool:
     return True
 
 
-def stop_steer_message(state: PhaseState, used: int, max_steers: int, context_tool: str) -> Optional[str]:
+def stop_steer_message(
+    state: PhaseState, used: int, max_steers: int, context_tool: str, ask_user: bool = False
+) -> Optional[str]:
     """Message that keeps a turn open while the cycle is unfinished, or None to let it stop.
 
     Every phase before DONE counts: weak models closed change tasks in UNDERSTAND/PLAN without touching a file.
     After ``max_steers`` fruitless attempts the turn may stop, so a model that cannot comply does not loop forever;
-    a cycle stopped after repeated identical failures (``state.stopped``) may stop at once, to explain them.
+    a cycle stopped after repeated identical failures (``state.stopped``) may stop at once, to explain them, and so
+    may a turn that asked the person something (``state.awaiting_user``), to wait for the answer.
+
+    ``ask_user``: the turn may ask the person now (``ask_user``: nothing written yet); the notice then says to call it
+    when something only the person knows is missing, instead of asking in the answer (which the gate would not let end
+    the turn), and, past the plan, to decline without undoing edits it hasn't made.
     """
-    if state.read_only or state.phase == "done" or state.stopped is not None or used >= max_steers:
+    if (
+        state.read_only
+        or state.phase == "done"
+        or state.stopped is not None
+        or state.awaiting_user is not None
+        or used >= max_steers
+    ):
         return None
     head = f"No puedes cerrar el turno todavía (fase actual: {state.phase}; aviso {used + 1}/{max_steers})."
     close = (
@@ -246,10 +343,17 @@ def stop_steer_message(state: PhaseState, used: int, max_steers: int, context_to
             if state.phase == "understand"
             else "Aprueba el alcance con `submit_plan` (ficheros y notas citadas)"
         )
+        missing = ASK_USER_STEER if ask_user else "Si de verdad falta información, pregúntaselo al usuario."
         return (
             f"{head} {nxt}. Después ejecuta el plan y completa: {close}. No afirmes cambios que no hayas hecho con una "
-            "herramienta. Si de verdad falta información, pregúntaselo al usuario. Si un requisito del proyecto impide "
-            "el cambio pedido, ciérralo con `decline_change` citándolo, sin cambiar código."
+            f"herramienta. {missing} Si un requisito del proyecto impide el cambio pedido, ciérralo con "
+            "`decline_change` citándolo, sin cambiar código."
+        )
+    if ask_user:
+        # Past the plan but nothing written in this turn: no edit to undo, and it may still ask the person.
+        return (
+            f"{head} Debes completar {close}. {ASK_USER_STEER} Si un requisito del proyecto impide el cambio pedido, "
+            "ciérralo con `decline_change` citándolo, sin cambiar código."
         )
     return (
         f"{head} Debes completar {close}. Si un requisito del proyecto impide el cambio pedido, deshaz lo editado y "

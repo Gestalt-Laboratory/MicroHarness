@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hashlib
+import inspect
 import json
 import mimetypes
 import threading
@@ -60,6 +62,17 @@ from micro_harness.tools import CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS, describe_too
 
 # A second turn of a conversation while one is running is refused (one turn at a time per session).
 TURN_IN_PROGRESS = "Ya hay un turno en marcha en esta conversación"
+# A turn of a conversation that is being compacted is refused too, with its own reason (its history untouched).
+COMPACTION_IN_PROGRESS = (
+    "Se está resumiendo esta conversación (compactándola): espera a que termine y vuelve a enviar tu mensaje."
+)
+# What a compaction stopped by the person raises (`CompactionStopped`): the conversation stays as it was.
+COMPACTION_STOPPED = "Compactación detenida por el usuario: la conversación sigue como estaba."
+# A compaction while a turn (or another compaction) holds the conversation (`SessionBusy`).
+SESSION_BUSY = (
+    "No se puede compactar la conversación ahora: hay un turno en marcha o ya se está compactando. Espera a que "
+    "termine y vuelve a intentarlo."
+)
 # What a tool stopped by the person returns to the model (and what the turn says when it stops).
 STOPPED_BY_USER = "Ejecución detenida por el usuario."
 # How long an extension's tool stopped mid-run gets to clean up (stop the processes it started, remove its temporary
@@ -90,6 +103,14 @@ def _effective_provider_url(pid: str, base_url: str) -> str:
 def _provider_secret_key(pid: str, url: str) -> str:
     norm_url = _normalize_url(url)
     return f"provider:{pid}:{hashlib.sha256(norm_url.encode('utf-8')).hexdigest()[:16]}"
+
+
+class SessionBusy(RuntimeError):
+    """The session is held by a turn or by another compaction (`AgentHarness.compact_session`): nothing changed."""
+
+
+class CompactionStopped(RuntimeError):
+    """The person stopped a compaction (`AgentHarness.abort`) before the summary replaced anything: nothing changed."""
 
 
 class LLMHTTPError(RuntimeError):
@@ -170,6 +191,9 @@ class AgentConfig(BaseModel):
     # After this many failed verifications in a row that fail the same way in a turn, the strict cycle stops: no more
     # writes, verifications or closing, and the agent explains what fails (0: never).
     strict_repeat_failure_limit: int = 0
+    # Offer the strict mode's `ask_user` in a change turn that hasn't written yet: the agent asks the person something
+    # it can't do the change without and ends the turn, instead of being kept open by the stop gate (False: never).
+    strict_allow_ask_user: bool = False
     # Name of the Context Kernel MCP server in mcp_servers.json.
     ck_server_name: str = "context-kernel"
     # NDA session: only honoured with a verified local model endpoint — loopback AND a provider declared as a local
@@ -234,7 +258,9 @@ class AgentHarness:
         set_remote_routers(self._config.omnillm_remote_routers)
         self._abort_events: dict[str, asyncio.Event] = {}
         # Sessions with a turn running (one at a time per session): claimed when a turn starts, always released.
+        # A compaction claims its session the same way, and is also in `_compacting` meanwhile.
         self._running: set[str] = set()
+        self._compacting: set[str] = set()
         self._running_lock = threading.Lock()
         self._pending_approvals: dict[str, asyncio.Future[str]] = {}
         self._pending_approval_meta: dict[str, dict[str, Any]] = {}
@@ -343,20 +369,28 @@ class AgentHarness:
         return False, f"Error en {name}: {type(exc).__name__}: {exc}"
 
     def is_running(self, session_id: str) -> bool:
-        """Whether a turn of *session_id* is running in this process."""
+        """Whether a turn of *session_id* (or a compaction of it) is running in this process."""
         with self._running_lock:
             return session_id in self._running
 
-    def _claim_turn(self, session_id: str) -> bool:
+    def _claim_turn(self, session_id: str, *, compaction: bool = False) -> bool:
         with self._running_lock:
             if session_id in self._running:
                 return False
             self._running.add(session_id)
+            if compaction:
+                self._compacting.add(session_id)
             return True
 
     def _release_turn(self, session_id: str) -> None:
         with self._running_lock:
             self._running.discard(session_id)
+            self._compacting.discard(session_id)
+
+    def _busy_reason(self, session_id: str) -> str:
+        """Why a turn of *session_id* can't start now: another turn, or a compaction."""
+        with self._running_lock:
+            return COMPACTION_IN_PROGRESS if session_id in self._compacting else TURN_IN_PROGRESS
 
     def _reject_turn(
         self, session: AgentSession, user_message: str, images: Optional[list[dict[str, str]]], error: str
@@ -519,6 +553,7 @@ class AgentHarness:
                 cfg.strict_max_tool_output_chars,
                 cfg.strict_check_env,
                 cfg.strict_repeat_failure_limit,
+                cfg.strict_allow_ask_user,
             ],
             sort_keys=True,
             default=str,
@@ -543,6 +578,7 @@ class AgentHarness:
                 require_context=cfg.strict_require_context,
                 check_env=cfg.strict_check_env,
                 repeat_failure_limit=max(0, int(cfg.strict_repeat_failure_limit or 0)),
+                allow_ask_user=bool(cfg.strict_allow_ask_user),
             )
             if not cfg.strict_require_context:
                 # No engine: nothing to inject at the turn's start nor to fill in engine calls.
@@ -1516,9 +1552,10 @@ class AgentHarness:
         """One turn of *session_id*: its events, ending in `done` (or an `error` if refused before the model).
 
         One turn at a time per session: while one runs (`is_running`) another only yields an `error` and leaves the
-        history untouched. The claim is released however the turn ends (finished, failed, aborted, closed early)."""
+        history untouched (`TURN_IN_PROGRESS`, or `COMPACTION_IN_PROGRESS` while the conversation is being compacted).
+        The claim is released however the turn ends (finished, failed, aborted, closed early)."""
         if not self._claim_turn(session_id):
-            yield {"type": "error", "error": TURN_IN_PROGRESS}
+            yield {"type": "error", "error": self._busy_reason(session_id)}
             return
         turn = self._run_turn(session_id, user_message, endpoint_info, workspace_override, images, permission_callback)
         try:
@@ -1836,13 +1873,22 @@ class AgentHarness:
                         break
 
                     if not tool_calls:
-                        # The stop gate keeps an unfinished change open a bounded number of times.
-                        steer = strict.on_stop(session_id) if strict is not None else None
+                        # The stop gate keeps an unfinished change open a bounded number of times (and, after
+                        # `ask_user`, asks once for an answer that puts the question to the person).
+                        answer = str(assistant_msg.get("content") or "")
+                        steer = strict.on_stop(session_id, answer=answer) if strict is not None else None
                         if steer:
                             session.messages.extend(injected([steer], from_ck=False))
                             save()
                             yield {"type": "info", "message": steer}
                             continue
+                        unasked = strict.unasked_question(session_id, answer) if strict is not None else None
+                        if unasked:
+                            # The turn waits for the person's answer: the question it waits for must reach her.
+                            added = f"\n\n{unasked}" if answer.strip() else unasked
+                            assistant_msg["content"] = answer + added
+                            save()
+                            yield {"type": "text_delta", "delta": added}
                         break
 
                     for tc in tool_calls:
@@ -1862,6 +1908,9 @@ class AgentHarness:
                         ext_owner = self.extension_for(fn_name) if fn_name in offered_tools else None
                         if strict is not None and fn_name in offered_tools and ext_owner is None:
                             parsed_args, strict_denial = strict.prepare_call(session_id, fn_name, parsed_args, tc_id)
+                        elif strict is not None and ext_owner is not None:
+                            # Outside the gate, but not once the agent asked the person (`ask_user`).
+                            strict_denial = strict.extension_call_denial(session_id, fn_name, tc_id)
                         elif strict is None and light_lock is not None:
                             # Light mode after `[confidencial]`: only read-only engine tools until the next turn.
                             strict_denial = confidential_lock_denial(fn_name, ck_prefix, light_lock)
@@ -1896,6 +1945,8 @@ class AgentHarness:
                             ok, output = await self._run_extension_tool(
                                 ext_owner, session, fn_name, parsed_args, ws_path, abort_ev
                             )
+                            if strict is not None:
+                                strict.extension_ran(session_id, ext_owner.tool_writes(fn_name))
                             save()
                         else:
                             mcp_target = self.mcp.resolve_tool_target(fn_name)
@@ -2207,7 +2258,61 @@ class AgentHarness:
             summary = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
         return summary
 
-    async def compact_session(self, session_id: str, endpoint_info: EndpointInfo) -> AgentSession:
+    async def compact_session(
+        self,
+        session_id: str,
+        endpoint_info: EndpointInfo,
+        *,
+        before: Optional[Callable[[list[dict[str, Any]]], Any]] = None,
+    ) -> AgentSession:
+        """Replace *session_id*'s history with a summary its model writes; the session as saved.
+
+        The session is held for the whole compaction the way a turn holds it (`is_running` says True, and a turn that
+        tries to start meanwhile is refused with `COMPACTION_IN_PROGRESS`, its history untouched), and released
+        however the compaction ends: done, failed, stopped or cancelled. If a turn or another compaction holds it,
+        `SessionBusy` is raised and nothing changes. `abort` stops it as it stops a turn: the summary's request is
+        cancelled and `CompactionStopped` raised, nothing changed (once *before* runs it is too late to stop).
+
+        Only the messages are replaced, in the session as it is then: a title or model chosen meanwhile stays, and a
+        conversation deleted meanwhile isn't brought back (`ValueError`, as for one that never existed).
+
+        *before*, if given, is called (a plain function or a coroutine function) with a copy of the messages about to
+        be replaced, once the summary is ready and just before they are, with the session still held: e.g. to keep the
+        whole conversation somewhere. If it raises, nothing changes and its exception propagates. It isn't called when
+        there is nothing to compact, the model fails or the compaction was stopped."""
+        if not self._claim_turn(session_id, compaction=True):
+            raise SessionBusy(SESSION_BUSY)
+        abort_ev = asyncio.Event()
+        self._abort_events[session_id] = abort_ev
+        try:
+            return await self._compact_held_session(session_id, endpoint_info, before, abort_ev)
+        finally:
+            self._abort_events.pop(session_id, None)
+            self._release_turn(session_id)
+
+    @staticmethod
+    async def _unless_aborted(work: Awaitable[Any], abort_ev: asyncio.Event) -> Any:
+        """*work*'s result, or `CompactionStopped` (with *work* cancelled) once *abort_ev* is set."""
+        task = asyncio.ensure_future(work)
+        stop = asyncio.ensure_future(abort_ev.wait())
+        try:
+            await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task})
+        if task.cancelled():
+            raise CompactionStopped(COMPACTION_STOPPED)
+        return task.result()
+
+    async def _compact_held_session(
+        self,
+        session_id: str,
+        endpoint_info: EndpointInfo,
+        before: Optional[Callable[[list[dict[str, Any]]], Any]],
+        abort_ev: asyncio.Event,
+    ) -> AgentSession:
         session = self.sessions.get_session(session_id)
         if session is None:
             raise ValueError(f"Sesión no encontrada: {session_id}")
@@ -2239,14 +2344,27 @@ class AgentHarness:
                 content = content[:4000] + "\n... [truncado]"
             transcript_lines.append(f"[{role}]\n{content}")
 
-        summary = await self.complete_text(ep, compact_prompt, "\n\n".join(transcript_lines))
+        summary = await self._unless_aborted(
+            self.complete_text(ep, compact_prompt, "\n\n".join(transcript_lines)), abort_ev
+        )
+        if abort_ev.is_set():
+            raise CompactionStopped(COMPACTION_STOPPED)
         if not summary.strip():
             raise RuntimeError("El modelo devolvió un resumen vacío al compactar.")
 
-        session.messages = [
-            stamp_message({
-                "role": "assistant",
-                "content": f"## Resumen de sesión compactada\n\n{summary.strip()}",
-            })
-        ]
-        return self.sessions.save_session(session)
+        if before is not None:
+            result = before(copy.deepcopy(session.messages))
+            if inspect.isawaitable(result):
+                await result
+        replaced = self.sessions.replace_messages(
+            session_id,
+            [
+                stamp_message({
+                    "role": "assistant",
+                    "content": f"## Resumen de sesión compactada\n\n{summary.strip()}",
+                })
+            ],
+        )
+        if replaced is None:
+            raise ValueError(f"Sesión no encontrada: {session_id}")
+        return replaced

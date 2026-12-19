@@ -165,6 +165,19 @@ class SessionStore:
             self._write_session_locked(session)
         return session
 
+    def replace_messages(self, session_id: str, messages: list[dict[str, Any]]) -> Optional[AgentSession]:
+        """Replace the stored session's messages and nothing else (its title, model, flags as they are on disk now);
+        None, writing nothing, when it no longer exists."""
+        with self._lock:
+            p = self._file_for(session_id)
+            sess = self._read_session_file(p)
+            if sess is None:
+                return None
+            sess.messages = messages
+            sess.updated_at = time.time()
+            self._write_session_locked(sess)
+            return sess
+
     def rename_session(self, session_id: str, title: str) -> Optional[AgentSession]:
         clean_title = title.strip()
         if not clean_title:

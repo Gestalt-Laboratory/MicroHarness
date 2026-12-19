@@ -4,7 +4,9 @@ A product (another harness with its own persona and workflow, e.g. an assistant 
 ``AgentHarness(..., extensions=[...])`` with objects derived from :class:`HarnessExtension`. Each turn the engine asks
 them, per session, which of its tools to offer, which tools of their own to add, what to append to the system prompt,
 whether the strict mode governs the turn and which paths it protects; the engine runs their tools itself, without the
-permission prompt or the strict gate (they are the product's own, trusted code).
+permission prompt or the strict gate (they are the product's own, trusted code). Only the strict cycle's own state
+stops them: once the agent asked the person (``ask_user``) they are refused until the next turn, like every tool that
+writes or moves the cycle on.
 
 In a strict turn the engine also asks them:
 
@@ -18,6 +20,9 @@ In a strict turn the engine also asks them:
   fails that check with its reason.
 - ``before_verification``: awaited by ``run_verification`` before the checks run (e.g. to prepare a cache they need
   offline); an exception fails the verification with its reason.
+- ``tool_writes``: whether one of its tools may change files in the workspace. Once it ran, the strict turn counts
+  as having written, as after the agent's own file tools: it can no longer ask the person (``ask_user``) nor turn a
+  query into a change (``start_change``).
 - ``strict_handoff``: whether the turn resumes a handoff left in the workspace (``.context-kernel/bridge-state.json``,
   another agent's plan in progress). A product whose workspaces no other agent hands off to says no: the file could
   only have been written by code run in the workspace (a check), and it would start the turn past the plan, skip the
@@ -82,6 +87,11 @@ class HarnessExtension:
     async def before_verification(self, session: AgentSession, workspace: Path) -> None:
         """Awaited by the strict mode's ``run_verification`` before its checks run."""
         return None
+
+    def tool_writes(self, name: str) -> bool:
+        """Whether this extension's tool *name* may change files in the workspace (in a strict turn it then counts as
+        a write once it ran, whatever it returned)."""
+        return False
 
     def strict_handoff(self, session: AgentSession, workspace: Path) -> Optional[bool]:
         """Whether the strict turn resumes a handoff left in the workspace; None leaves the default (it does)."""
