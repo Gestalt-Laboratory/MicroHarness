@@ -6,6 +6,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { hubGet, hubSend, type CkProject } from './api'
+import { withBase } from '../base'
 import { workspaceChip } from './chats'
 import { CheckBox, DbIcon, LockIcon, PlusIcon, Svg, Tag } from './ui'
 
@@ -413,8 +414,292 @@ export function SpecSelector({ sessionId }: { sessionId: string }) {
   )
 }
 
-/** Both selectors side by side, for the agent chat page (above its input box). */
-export function ChatContextBar({ sessionId, onCreateProject }: ProjectSelectorProps) {
+export interface ChatModel {
+  id: string
+  backend: string
+  privacy: string
+}
+
+export interface ChatModels {
+  chosen: string
+  default: string
+  provider: string
+  models: ChatModel[]
+  error: string
+  /** The NDA projects this chat consults: then only private models are listed (and accepted). */
+  nda?: string[]
+}
+
+async function agentJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(withBase(`/api/agent${path}`), {
+    credentials: 'same-origin',
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+  })
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`
+    try {
+      const body = await res.json()
+      detail = body.detail || body.error || detail
+    } catch {
+      /* sin cuerpo JSON */
+    }
+    throw new Error(detail)
+  }
+  return res.json() as Promise<T>
+}
+
+/** The provider of a router model (`openai/gpt-x` → `openai`); a plain id is the engine's. */
+export function modelGroup(m: ChatModel): string {
+  if (m.backend) return m.backend
+  const slash = m.id.indexOf('/')
+  return slash > 0 ? m.id.slice(0, slash) : 'local'
+}
+
+/** Models matching every word of `query`, grouped by provider in the order they came. */
+export function groupModels(models: ChatModel[], query: string): Array<[string, ChatModel[]]> {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  const groups: Array<[string, ChatModel[]]> = []
+  const index: Record<string, ChatModel[]> = {}
+  for (const m of models) {
+    const hay = `${m.id} ${modelGroup(m)}`.toLowerCase()
+    if (!words.every((w) => hay.includes(w))) continue
+    const g = modelGroup(m)
+    if (!index[g]) {
+      index[g] = []
+      groups.push([g, index[g]])
+    }
+    index[g].push(m)
+  }
+  return groups
+}
+
+// El modelo de este chat: los del proveedor del agente (con el router de OmniLLm, los de todos sus backends como
+// `backend/modelo`; en una sesión confidencial, sólo los privados). Sin elegir, el del agente.
+export function ModelSelector({ sessionId }: { sessionId: string }) {
+  const [data, setData] = useState<ChatModels | null>(null)
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [error, setError] = useState('')
+  const root = useRef<HTMLDivElement>(null)
+  const search = useRef<HTMLInputElement>(null)
+  const sid = encodeURIComponent(sessionId || '')
+  const load = useCallback(
+    () =>
+      agentJson<ChatModels>(`/sessions/${sid}/models`)
+        .then((d) => {
+          setData(d)
+          setError(d.error || '')
+        })
+        .catch((e) => setError((e as Error).message)),
+    [sid],
+  )
+  useEffect(() => {
+    setData(null)
+    setOpen(false)
+    setQuery('')
+    setError('')
+    if (sessionId) load()
+  }, [sessionId, load])
+  useEffect(() => {
+    if (open) {
+      load()
+      setTimeout(() => search.current?.focus(), 0)
+    }
+  }, [open, load])
+  useDismiss(open, root, () => setOpen(false))
+  if (!sessionId) return null
+
+  const choose = async (model: string) => {
+    try {
+      await agentJson(`/sessions/${sid}/model`, { method: 'PUT', body: JSON.stringify({ model }) })
+      setData((d) => (d ? { ...d, chosen: model } : d))
+      setOpen(false)
+      setQuery('')
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+  const chosen = data?.chosen || ''
+  const label = chosen || (data?.default ? `${data.default} · por defecto` : 'Modelo')
+  const groups = groupModels(data?.models || [], query)
+  const typed = query.trim()
+  const nda = data?.nda || []
+
+  return (
+    <div className="ckp-ctx" data-place="dock" ref={root} data-chat-model={sessionId}>
+      <button
+        type="button"
+        className="ckp-ctx-trigger"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="Modelo de este chat"
+        title={chosen ? `Modelo de este chat: ${chosen}` : `Modelo del agente: ${data?.default || '—'}`}
+        onClick={() => setOpen(!open)}
+      >
+        <Svg size={16}>
+          <path d="M10 3l6 3.5v7L10 17l-6-3.5v-7z M10 10l6-3.5 M10 10v7 M10 10L4 6.5" />
+        </Svg>
+        <span className="ckp-ctx-label">{label}</span>
+        <Caret open={open} />
+      </button>
+      {open ? (
+        <div className="ckp-ctx-menu" role="menu" aria-label="Modelos">
+          <div className="ckp-ctx-caption">Modelo de este chat{data?.provider ? ` · ${data.provider}` : ''}</div>
+          {nda.length ? (
+            <div className="ckp-ctx-note" data-tone="danger">
+              {`Proyecto NDA (${nda.join(', ')}): sólo modelos privados, que no salen de los equipos de la compañía.`}
+            </div>
+          ) : null}
+          <input
+            ref={search}
+            className="input"
+            style={{ margin: '4px 4px 6px', width: 'calc(100% - 8px)' }}
+            placeholder="Buscar modelo o proveedor…"
+            aria-label="Buscar modelo"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                const first = groups[0]?.[1][0]
+                if (first) choose(first.id)
+                else if (typed && !nda.length) choose(typed)
+              }
+            }}
+          />
+          <div className="ckp-ctx-list" style={{ overflowY: 'auto' }}>
+            <button type="button" role="menuitemradio" aria-checked={!chosen} className="ckp-ctx-item" onClick={() => choose('')}>
+              <CheckBox on={!chosen} />
+              <span className="ckp-ctx-main">
+                <span className="ckp-ctx-name">Por defecto del agente</span>
+                <span className="ckp-ctx-sub">{data?.default || '—'}</span>
+              </span>
+            </button>
+            {data === null ? <div className="ckp-ctx-note">Cargando modelos…</div> : null}
+            {groups.map(([group, list]) => (
+              <React.Fragment key={group}>
+                <div className="ckp-ctx-caption">{group}</div>
+                {list.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={chosen === m.id}
+                    className="ckp-ctx-item"
+                    onClick={() => choose(m.id)}
+                  >
+                    <CheckBox on={chosen === m.id} />
+                    <span className="ckp-ctx-main">
+                      <span className="ckp-ctx-name">
+                        {m.id}
+                        {m.privacy === 'privado' ? <Tag tone="info">privado</Tag> : null}
+                      </span>
+                    </span>
+                  </button>
+                ))}
+              </React.Fragment>
+            ))}
+            {data && !groups.length && typed && !nda.length ? (
+              <button type="button" role="menuitem" className="ckp-ctx-item" onClick={() => choose(typed)}>
+                <span className="ckp-ctx-icon">
+                  <PlusIcon />
+                </span>
+                Usar «{typed}» (un modelo que no está en la lista)
+              </button>
+            ) : null}
+          </div>
+          {error ? (
+            <div className="ckp-ctx-foot">
+              <div className="ckp-ctx-note" data-tone="danger">
+                {error}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+export interface ReinforcementProps {
+  /** The agent's strict mode («refuerzo»), and how to change it (the agent page saves it in its config). */
+  strictMode?: boolean
+  onStrictMode?: (on: boolean) => unknown
+}
+
+// El refuerzo: modo ligero o estricto (el ciclo entender → plan → ejecutar → verificar → registrar). También es el
+// contexto que pide al router de OmniLLm: ligero, las notas; estricto, además requisitos y perfil técnico.
+export function ReinforcementSelector({ strictMode, onStrictMode }: ReinforcementProps) {
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const root = useRef<HTMLDivElement>(null)
+  useDismiss(open, root, () => setOpen(false))
+  if (!onStrictMode) return null
+  const choose = async (on: boolean) => {
+    setBusy(true)
+    try {
+      await onStrictMode(on)
+      setOpen(false)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const options: Array<[boolean, string, string]> = [
+    [false, 'Ligero', 'Sin fases: el agente trabaja libre; el router añade las notas del proyecto.'],
+    [true, 'Estricto', 'Entender → plan → ejecutar → verificar → registrar, con el plan citando notas y la verificación del harness; el router añade además requisitos y perfil técnico.'],
+  ]
+  return (
+    <div className="ckp-ctx" data-place="dock" ref={root} data-reinforcement>
+      <button
+        type="button"
+        className="ckp-ctx-trigger"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="Refuerzo del agente"
+        title="Refuerzo: modo ligero o estricto (para todos los chats del agente)"
+        onClick={() => setOpen(!open)}
+      >
+        <Svg size={16}>
+          <path d="M10 2.5l6 2.5v4.5c0 3.8-2.6 6.5-6 8-3.4-1.5-6-4.2-6-8V5z" />
+        </Svg>
+        <span className="ckp-ctx-label">{strictMode ? 'Estricto' : 'Ligero'}</span>
+        <Caret open={open} />
+      </button>
+      {open ? (
+        <div className="ckp-ctx-menu" role="menu" aria-label="Refuerzo">
+          <div className="ckp-ctx-caption">Refuerzo (todos los chats del agente)</div>
+          <div className="ckp-ctx-list">
+            {options.map(([on, name, help]) => (
+              <button
+                key={name}
+                type="button"
+                role="menuitemradio"
+                aria-checked={!!strictMode === on}
+                className="ckp-ctx-item"
+                disabled={busy}
+                onClick={() => choose(on)}
+              >
+                <CheckBox on={!!strictMode === on} />
+                <span className="ckp-ctx-main">
+                  <span className="ckp-ctx-name">{name}</span>
+                  <span className="ckp-ctx-sub" style={{ whiteSpace: 'normal' }}>{help}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/** The model, reinforcement, project and spec selectors side by side, for the agent chat page (above its input). */
+export function ChatContextBar({
+  sessionId,
+  onCreateProject,
+  strictMode,
+  onStrictMode,
+}: ProjectSelectorProps & ReinforcementProps) {
   if (!sessionId) return null
   return (
     <div
@@ -422,6 +707,8 @@ export function ChatContextBar({ sessionId, onCreateProject }: ProjectSelectorPr
       data-ck-context-bar={sessionId}
       style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, minWidth: 0, color: 'var(--text-secondary)', fontSize: 13 }}
     >
+      <ModelSelector sessionId={sessionId} />
+      <ReinforcementSelector strictMode={strictMode} onStrictMode={onStrictMode} />
       <ProjectSelector sessionId={sessionId} onCreateProject={onCreateProject} />
       <SpecSelector sessionId={sessionId} />
     </div>

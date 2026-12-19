@@ -56,6 +56,9 @@ class HeadlessSummary:
     errors: int = 0
     strict: Optional[dict[str, Any]] = None
     _step_text: list[str] = field(default_factory=list)
+    # The step's `usage` came: text after it is the engine's own addition to that step's answer (the question the
+    # strict mode's `ask_user` waits for, when the model left it out).
+    _step_closed: bool = False
     _last_text: str = ""
     _last_prompt: int = 0
 
@@ -63,9 +66,13 @@ class HeadlessSummary:
         t = ev.get("type")
         if t == "step_start":
             self._step_text = []
+            self._step_closed = False
         elif t == "text_delta":
             self._step_text.append(str(ev.get("delta") or ""))
+            if self._step_closed:
+                self._last_text = "".join(self._step_text).strip()
         elif t == "usage":
+            self._step_closed = True
             # `usage` closes a model step and carries the turn's running totals.
             self.steps += 1
             prompt = int(ev.get("prompt_tokens") or 0)

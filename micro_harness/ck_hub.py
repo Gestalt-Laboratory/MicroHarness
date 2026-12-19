@@ -223,8 +223,11 @@ class HubService:
         timeout_s: float = 60.0,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         popen: Callable[..., Any] = subprocess.Popen,
+        token: Optional[str] = None,
     ) -> None:
         self.hub_url = hub_url.rstrip("/")
+        # `CK_HUB_TOKEN`: a hub started with it (the Plataforma's) answers only requests carrying it as a bearer token.
+        self.token = (os.environ.get("CK_HUB_TOKEN", "") if token is None else token).strip()
         self.repo_dir = repo_dir
         host = urlsplit(self.hub_url).hostname or ""
         self.autostart = autostart and is_loopback_host(host)
@@ -236,7 +239,8 @@ class HubService:
         self._lock = asyncio.Lock()
 
     def client(self, timeout: float = 120.0) -> httpx.AsyncClient:
-        return httpx.AsyncClient(base_url=self.hub_url, timeout=timeout, transport=self.transport)
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else None
+        return httpx.AsyncClient(base_url=self.hub_url, timeout=timeout, transport=self.transport, headers=headers)
 
     async def healthy(self) -> bool:
         try:
@@ -672,6 +676,75 @@ async def _body(request: Request) -> Any:
         return None
 
 
+def project_for_workspace(workspace: str, projects: list[dict[str, Any]]) -> str:
+    """The project whose repository holds *workspace* (the deepest, if they nest), or ""."""
+    if not workspace:
+        return ""
+
+    def norm(path: str) -> str:
+        return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+
+    ws = norm(workspace)
+    best, depth = "", -1
+    for project in projects:
+        pid, repo = str(project.get("project_id") or ""), str(project.get("repo_path") or "")
+        if not pid or not repo or not PROJECT_ID.match(pid):
+            continue
+        root = norm(repo)
+        if (ws == root or ws.startswith(root.rstrip(os.sep) + os.sep)) and len(root) > depth:
+            best, depth = pid, len(root)
+    return best
+
+
+class SessionProjects:
+    """Which Context Kernel project a chat works on, for OmniLLm's usage ledger (`X-OmniLLm-Project`): the one chosen
+    in the chat when it is just one, else the project whose repository holds its workspace. The hub's project list is
+    kept `TTL_S` seconds; with the hub down there is no project, never an error."""
+
+    TTL_S = 60.0
+
+    def __init__(self, hub: "HubService", projects_file: Callable[[], str]) -> None:
+        self.hub = hub
+        self.projects_file = projects_file
+        self._cache: tuple[float, Optional[list[dict[str, Any]]]] = (0.0, [])
+
+    async def _read(self) -> Optional[list[dict[str, Any]]]:
+        """The hub's projects, or None when it can't be read (kept `TTL_S` seconds either way)."""
+        stamp, items = self._cache
+        if time.monotonic() - stamp < self.TTL_S:
+            return items
+        read: Optional[list[dict[str, Any]]]
+        try:
+            async with self.hub.client(timeout=3.0) as c:
+                res = await c.get("/api/projects")
+            data = res.json() if res.status_code < 400 else None
+            read = list(data.get("items") or data.get("projects") or []) if isinstance(data, dict) else None
+        except Exception:  # noqa: BLE001 - no hub
+            read = None
+        self._cache = (time.monotonic(), read)
+        return read
+
+    async def _projects(self) -> list[dict[str, Any]]:
+        return await self._read() or []
+
+    async def nda(self, session_id: str, workspace: str) -> list[str]:
+        """The confidential (NDA) projects among those this chat consults: its workspace's and the ones chosen in it.
+        With the hub unreadable the chosen ones count as NDA (fail closed)."""
+        chosen = selection_of(self.projects_file(), session_id) if SESSION_ID.match(session_id or "") else []
+        items = await self._read()
+        if items is None:
+            return sorted(set(chosen))
+        by_id = {str(p.get("project_id")): p for p in items if isinstance(p, dict)}
+        ids = set(chosen) | {project_for_workspace(workspace, items)}
+        return sorted(i for i in ids if i in by_id and by_id[i].get("confidential") is not False)
+
+    async def resolve(self, session_id: str, workspace: str) -> str:
+        chosen = selection_of(self.projects_file(), session_id) if SESSION_ID.match(session_id or "") else []
+        if len(chosen) == 1:
+            return chosen[0]
+        return project_for_workspace(workspace, await self._projects())
+
+
 def confidential_checker(get_config: Callable[[], Any], get_endpoint: Callable[[], Any]) -> Callable[[], bool]:
     """Whether this MicroHarness runs a confidential session: Context Kernel confidential on and a verified local model."""
 
@@ -727,6 +800,10 @@ def create_context_kernel_router(harness: Any, endpoint_provider: Callable[[], A
     def workspace_of(session_id: str) -> Optional[str]:
         sess = harness.sessions.get_session(session_id)
         return (sess.workspace or None) if sess else None
+
+    session_projects = SessionProjects(hub, lambda: chat_projects_file(dict(os.environ)))
+    harness.project_resolver = session_projects.resolve
+    harness.nda_resolver = session_projects.nda
 
     router = create_ck_hub_router(
         hub,

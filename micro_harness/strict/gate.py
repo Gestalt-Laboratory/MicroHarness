@@ -70,9 +70,13 @@ _MANIFEST = re.compile(
 class GateOptions:
     context_tool_prefix: str = DEFAULT_CONTEXT_TOOL_PREFIX
     always_allowed_tools: frozenset[str] = PHASE_TOOLS
+    # The profile and the requirements in force: no file tool writes them, in any phase (reading them is allowed).
     protected_files: tuple[str, ...] = DEFAULT_PROTECTED_FILES
     # Where the agent may read once the context is loaded, in any phase (default: the whole workspace).
     read_roots: tuple[str, ...] = ("./",)
+    # Paths a product built on the engine protects this turn (`HarnessExtension.strict_protected_paths`): no file
+    # tool writes them, in any phase; reading them stays allowed, as for `protected_files`.
+    write_protected: tuple[str, ...] = ()
 
 
 @dataclass
@@ -158,13 +162,26 @@ def evaluate_gate_decision(
     # Installing or changing dependencies and toolchains requires a human change of the profile.
     if mutating and targets and any(_MANIFEST.search(t) for t in targets):
         return _deny("gate:manifest", "Manifiesto, lockfile o versión de herramienta protegido: requiere revisión humana.")
-    protected_hit = next((t for t in targets or [] if is_in_scope(t, list(opts.protected_files), workspace)), None)
+    # Reading them stays allowed: the agent may need to see the rules it must follow.
+    protected_hit = (
+        next((t for t in targets or [] if is_in_scope(t, list(opts.protected_files), workspace)), None)
+        if mutating
+        else None
+    )
     if protected_hit:
         return _deny(
             "gate:protected",
             f'"{protected_hit}" está protegido: el perfil técnico y los requisitos vigentes sólo los modifica una persona '
             "(los cambios de requisitos se proponen en `openspec/changes/`).",
         )
+    if mutating and opts.write_protected:
+        product_hit = next((t for t in targets or [] if is_in_scope(t, list(opts.write_protected), workspace)), None)
+        if product_hit:
+            return _deny(
+                "gate:protected",
+                f'"{product_hit}" está protegido en este turno: ninguna herramienta del agente puede modificarlo '
+                "(puedes leerlo).",
+            )
 
     # Once the context is loaded, reading is free in every phase: the plan's scope bounds what the change touches,
     # not what the agent may look at. Reads stay inside `read_roots` (the workspace by default).

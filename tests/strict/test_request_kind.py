@@ -88,3 +88,12 @@ def test_request_kind_reasons_and_word_boundaries_with_accents():
     assert kind('¿Qué tal si quieres? No.') == 'question'
     assert classify_request('¿Qué hace?').reason == 'sin verbo de cambio: consulta'
     assert len(user_request_text([{'content': [{'type': 'text', 'text': 'x' * 3000}]}])) == 1500
+
+
+def test_construir_y_desarrollar_son_cambios_sus_sustantivos_no() -> None:
+    from micro_harness.strict.request_kind import classify_request
+
+    for texto in ("Ficha aprobada. Construye la herramienta según la ficha.", "Desarrolla el informe", "Construyelo"):
+        assert classify_request(texto).kind == "change", texto
+    for texto in ("¿Qué construcción tiene la casa?", "¿Cómo se desarrolló el proyecto?"):
+        assert classify_request(texto).kind == "question", texto

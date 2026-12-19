@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from micro_harness.browser import BROWSER_TOOL_SCHEMA
-from micro_harness.engine import AgentConfig, AgentHarness, EndpointInfo, audit_log_path_error
+from micro_harness.engine import AgentConfig, AgentHarness, EndpointInfo, SessionBusy, audit_log_path_error
 from micro_harness.context_kernel import remote_router_error
 from micro_harness.local_only import is_remote_scope, workspace_within
 from micro_harness.mcp_client import MCPServerConfig
@@ -50,6 +50,10 @@ class PromptUpdateBody(BaseModel):
 class CreateSessionBody(BaseModel):
     title: str = "Nueva sesión"
     workspace: str = ""
+
+
+class ChooseModelBody(BaseModel):
+    model: str = ""
 
 
 class RenameSessionBody(BaseModel):
@@ -505,7 +509,8 @@ def create_agent_router(
         sess = harness.sessions.get_session(session_id)
         if sess is None:
             raise HTTPException(status_code=404, detail="Sesión no encontrada")
-        return sess.model_dump(mode="json")
+        # Whether a turn of it is running now (one at a time per session): a page reloaded mid-turn knows to wait.
+        return {**sess.model_dump(mode="json"), "running": harness.is_running(session_id)}
 
     @router.patch("/sessions/{session_id}")
     async def rename_session(session_id: str, body: RenameSessionBody) -> dict[str, Any]:
@@ -516,6 +521,27 @@ def create_agent_router(
         if sess is None:
             raise HTTPException(status_code=404, detail="Sesión no encontrada")
         return sess.model_dump(mode="json")
+
+    @router.get("/sessions/{session_id}/models")
+    async def session_models(session_id: str) -> dict[str, Any]:
+        try:
+            return await harness.session_models(session_id, endpoint_provider())
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.put("/sessions/{session_id}/model")
+    async def choose_session_model(session_id: str, body: ChooseModelBody) -> dict[str, Any]:
+        # An NDA chat only takes a private model (the agent's default is checked when a turn starts).
+        refusal = await harness.check_session_model(session_id, endpoint_provider(), body.model) if body.model.strip() else ""
+        if refusal.startswith("[confidencial]"):
+            raise HTTPException(status_code=403, detail=refusal)
+        try:
+            sess = harness.sessions.set_chosen_model(session_id, body.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Sesión no encontrada")
+        return {"id": sess.id, "chosen_model": sess.chosen_model}
 
     @router.delete("/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, bool]:
@@ -530,6 +556,9 @@ def create_agent_router(
         try:
             sess = await harness.compact_session(session_id, endpoint_provider())
             return sess.model_dump(mode="json")
+        except SessionBusy as exc:
+            # A turn (or another compaction) holds the conversation: nothing changed, try again later.
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:

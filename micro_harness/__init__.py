@@ -9,6 +9,7 @@ from micro_harness.prompts import PromptStore
 from micro_harness.providers import AIProviderInfo, ProviderUserConfig, get_provider_catalog
 from micro_harness.sessions import AgentSession, SessionStore
 from micro_harness.skills import SkillEntry, SkillStore
+from micro_harness.strict.verification import minimal_check_env
 from micro_harness.version import APP_VERSION as __version__
 
 __all__ = [
@@ -28,4 +29,5 @@ __all__ = [
     "SkillStore",
     "__version__",
     "get_provider_catalog",
+    "minimal_check_env",
 ]

@@ -36,6 +36,8 @@ class AgentSession(BaseModel):
     # for ck-hub's MicroHarness adapter. Absent in older files.
     model: str = ""
     governance: Optional[dict[str, Any]] = None
+    # The model this chat uses, chosen in its context bar (OmniLLm's router: `backend/model`); "" = the agent's one.
+    chosen_model: str = ""
 
 
 def stamp_message(msg: dict[str, Any], now: Optional[float] = None) -> dict[str, Any]:
@@ -72,6 +74,8 @@ class SessionStore:
             header["confidential"] = True
         if session.model:
             header["model"] = session.model
+        if session.chosen_model:
+            header["chosen_model"] = session.chosen_model
         if session.governance:
             header["governance"] = session.governance
         lines = [json.dumps(header, ensure_ascii=False)]
@@ -114,6 +118,7 @@ class SessionStore:
             messages=messages,
             confidential=meta.get("confidential") is True,
             model=str(meta.get("model") or "") if isinstance(meta.get("model"), str) else "",
+            chosen_model=str(meta.get("chosen_model") or "") if isinstance(meta.get("chosen_model"), str) else "",
             governance=meta.get("governance") if isinstance(meta.get("governance"), dict) else None,
         )
 
@@ -160,6 +165,19 @@ class SessionStore:
             self._write_session_locked(session)
         return session
 
+    def replace_messages(self, session_id: str, messages: list[dict[str, Any]]) -> Optional[AgentSession]:
+        """Replace the stored session's messages and nothing else (its title, model, flags as they are on disk now);
+        None, writing nothing, when it no longer exists."""
+        with self._lock:
+            p = self._file_for(session_id)
+            sess = self._read_session_file(p)
+            if sess is None:
+                return None
+            sess.messages = messages
+            sess.updated_at = time.time()
+            self._write_session_locked(sess)
+            return sess
+
     def rename_session(self, session_id: str, title: str) -> Optional[AgentSession]:
         clean_title = title.strip()
         if not clean_title:
@@ -171,6 +189,20 @@ class SessionStore:
                 return None
             sess.title = clean_title[:120]
             sess.updated_at = time.time()
+            self._write_session_locked(sess)
+            return sess
+
+    def set_chosen_model(self, session_id: str, model: str) -> Optional[AgentSession]:
+        """The model this chat uses ("" = the agent's). A model id is one printable line of at most 200 characters."""
+        clean = (model or "").strip()
+        if len(clean) > 200 or not clean.isprintable():
+            raise ValueError("Modelo no válido")
+        with self._lock:
+            p = self._file_for(session_id)
+            sess = self._read_session_file(p)
+            if sess is None:
+                return None
+            sess.chosen_model = clean
             self._write_session_locked(sess)
             return sess
 

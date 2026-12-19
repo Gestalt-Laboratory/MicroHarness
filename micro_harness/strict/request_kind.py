@@ -73,7 +73,7 @@ _ES_STEMS = (
     'refactoriz', 'actualiz', 'escrib', 'sustitu', 'reemplaz', 'muev', 'mover', 'extra', 'migr', 'aplic', 'integr',
     'configur', 'ajust', 'optimiz', 'incluy', 'incluir', 'separ', 'divid', 'conviert', 'convert', 'traduc', 'document',
     'testea', 'anade', 'pon', 'sube', 'subir', 'genera', 'aument', 'reduc', 'increment', 'disminu', 'ampli', 'establec',
-    'fij', 'activ', 'desactiv', 'habilit', 'deshabilit', 'limit', 'restring', 'permit',
+    'fij', 'activ', 'desactiv', 'habilit', 'deshabilit', 'limit', 'restring', 'permit', 'constru', 'desarroll',
 )
 # Noun, participle and gerund endings (not -ente: «implemente» is an imperative); a plural («cambios», «ajustes»)
 # is a noun too, unless it ends in an enclitic pronoun («cámbialos», «añádelas»).
@@ -142,6 +142,11 @@ def _is_action_verb(word: str) -> bool:
     if folded.endswith('s') and not _ES_ENCLITIC_PLURAL.search(folded):
         return False
     return any(folded.startswith(stem) for stem in _ES_STEMS)
+
+
+def has_question_prefix(text: str) -> bool:
+    """Whether the user marked the request as a query (``/consulta``, ``/pregunta``, ``/question``, ``/ask``)."""
+    return bool(_QUESTION_PREFIX.search(text))
 
 
 def classify_request(text: str) -> RequestClassification:

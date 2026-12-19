@@ -211,6 +211,15 @@ def no_project_change_notice(reason: str) -> str:
     )
 
 
+def server_context_notice(project: str) -> str:
+    """What the agent is told when OmniLLm's router adds the project's context to the turn (the team's single context)."""
+    return (
+        f"[Contexto del proyecto {project}] Lo añade el servidor (el router de OmniLLm) al principio de la petición del "
+        "usuario, con la etiqueta <contexto-del-proyecto>: es el mismo para todo el equipo. Úsalo y cita sus notas en el "
+        "plan como harías con el del motor; si necesitas más, consulta el motor con sus herramientas."
+    )
+
+
 def no_project_notice(reason: str, unavailable: bool) -> str:
     """What the agent is told when its workspace is no project: a query, and what the user can do about it."""
     if unavailable:
@@ -225,6 +234,15 @@ def no_project_notice(reason: str, unavailable: bool) -> str:
     )
 
 
+def _mode_label(kind: str) -> str:
+    return "consulta (solo lectura)" if kind == "question" else "cambio (ciclo completo)"
+
+
+def turn_mode_text(kind: str, kind_reason: str = "") -> str:
+    """The turn's kind alone, injected instead of the snapshot when the strict mode runs without the engine."""
+    return f"[Modo del turno] modo={_mode_label(kind)}: {kind_reason}"
+
+
 def snapshot_text(
     phase: str,
     scope_files: list[str],
@@ -236,8 +254,7 @@ def snapshot_text(
     """The «[KAG/CAG Snapshot]» line injected at every turn's first step."""
     parts = ["[KAG/CAG Snapshot]"]
     if kind:
-        mode = "consulta (solo lectura)" if kind == "question" else "cambio (ciclo completo)"
-        parts.append(f"modo={mode}: {kind_reason}")
+        parts.append(f"modo={_mode_label(kind)}: {kind_reason}")
     parts += [
         f"phase={phase}",
         f"scope={','.join(scope_files) or 'none'}",
