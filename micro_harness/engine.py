@@ -34,6 +34,7 @@ from micro_harness.context_kernel import (
     router_injects_context,
     server_context_notes,
 )
+from micro_harness.extensions import HarnessExtension
 from micro_harness.mcp_client import MCPManager, mcp_confidential_refusal
 from micro_harness.permissions import (
     PermissionDecision,
@@ -194,13 +195,17 @@ class AgentHarness:
         on_progress: Optional[Callable[[float, Optional[float]], None]] = None,
         on_complete: Optional[Callable[[int, int, float, Optional[float]], None]] = None,
         approval_timeout_s: float = 300.0,
+        extensions: tuple[HarnessExtension, ...] | list[HarnessExtension] = (),
+        prompt_defaults: Optional[dict[str, str]] = None,
     ) -> None:
         self.agent_dir = ensure_private_dir(agent_dir)
+        # A product built on this engine (`extensions.py`): its tools, prompt and strict mode per session.
+        self.extensions: list[HarnessExtension] = list(extensions)
         self.config_file = self.agent_dir / "config.json"
         self.default_workspace = str(default_workspace or Path.cwd())
         self._lock = threading.Lock()
         self._secrets = SecretStore(service_name="micro_harness", fallback_file=self.agent_dir / ".secrets.json")
-        self.prompts = PromptStore(self.agent_dir)
+        self.prompts = PromptStore(self.agent_dir, defaults=prompt_defaults)
         self.skills = SkillStore(self.agent_dir)
         self.mcp = MCPManager(self.agent_dir, secrets=self._secrets)
         self.sessions = SessionStore(self.agent_dir)
@@ -223,6 +228,36 @@ class AgentHarness:
         self.project_resolver: Optional[Callable[[str, str], Awaitable[str]]] = None
         # The confidential (NDA) projects a chat consults (`ck_hub.SessionProjects.nda`): only private models for it.
         self.nda_resolver: Optional[Callable[[str, str], Awaitable[list[str]]]] = None
+
+    def extension_for(self, tool: str) -> Optional[HarnessExtension]:
+        """The extension that owns *tool*, if any."""
+        for ext in self.extensions:
+            if ext.owns_tool(tool):
+                return ext
+        return None
+
+    def strict_mode_for(self, session: AgentSession, workspace: Path, cfg: AgentConfig) -> bool:
+        """Whether the strict mode governs this session's turn: an extension's choice, else the agent's setting."""
+        for ext in self.extensions:
+            choice = ext.strict_mode(session, workspace)
+            if choice is not None:
+                return bool(choice)
+        return bool(cfg.strict_mode)
+
+    def strict_state(self, session_id: str) -> Optional[Any]:
+        """The strict mode's phase state of *session_id* this process holds (its last turn), if any."""
+        return self._strict.state_for(session_id) if self._strict is not None else None
+
+    def extension_tools(self, session: AgentSession, workspace: Path, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """*tools* as the extensions leave them for this turn: filtered, plus their own."""
+        for ext in self.extensions:
+            tools = ext.filter_tools(session, workspace, tools)
+            tools = [*tools, *ext.tool_schemas(session, workspace)]
+        return tools
+
+    def extension_prompt(self, session: AgentSession, workspace: Path) -> str:
+        parts = [ext.system_prompt(session, workspace).strip() for ext in self.extensions]
+        return "\n\n".join(p for p in parts if p)
 
     @staticmethod
     def with_session_model(ep: EndpointInfo, session: Optional[AgentSession]) -> EndpointInfo:
@@ -1367,8 +1402,9 @@ class AgentHarness:
         ck_prefix = mcp_tool_prefix(cfg.ck_server_name or "context-kernel")
         ws = (workspace_override or session.workspace or cfg.workspace_dir or self.default_workspace).strip()
         project = await self.session_project(session_id, ws)
+        strict_on = self.strict_mode_for(session, Path(ws).expanduser(), cfg)
         # The mode the router injects with: «Estricto» adds the requirements and the technical profile.
-        ep = with_project_header(ep, project, "estricto" if cfg.strict_mode else "ligero")
+        ep = with_project_header(ep, project, "estricto" if strict_on else "ligero")
         # The router adds this project's context itself (the team's single context): the strict mode doesn't too.
         server_context = project if project and await router_injects_context(ep, project) else ""
         ws_path = Path(ws).expanduser()
@@ -1424,7 +1460,8 @@ class AgentHarness:
             return await self.mcp.call_tool(name, args)
 
         tools, mcp_warnings = await self.collect_tools()
-        if cfg.strict_mode:
+        tools = self.extension_tools(session, ws_path, tools)
+        if strict_on:
             strict = self.strict_for(cfg, ep)
             tool_names = {str((t.get("function") or {}).get("name") or "") for t in tools if isinstance(t, dict)}
             if strict.cfg.require_context and strict.cfg.context_tool not in tool_names:
@@ -1454,6 +1491,10 @@ class AgentHarness:
             skills_catalog=skills_catalog,
             include_project_instructions=bool(trust_info["trusted"]),
         )
+        ext_text = self.extension_prompt(session, ws_path)
+        if ext_text:
+            system_prompt = f"{system_prompt}\n\n{ext_text}"
+        strict_text = ""
         if strict is not None:
             strict_text = strict.system_prompt(session_id, str(ws_path))
             if strict_text:
@@ -1622,7 +1663,9 @@ class AgentHarness:
                             parsed_args = {}
 
                         strict_denial: Optional[str] = None
-                        if strict is not None and fn_name in offered_tools:
+                        # An extension's own tool: the product's trusted code, outside the gate and the approvals.
+                        ext_owner = self.extension_for(fn_name) if fn_name in offered_tools else None
+                        if strict is not None and fn_name in offered_tools and ext_owner is None:
                             parsed_args, strict_denial = strict.prepare_call(session_id, fn_name, parsed_args, tc_id)
                         elif strict is None and light_lock is not None:
                             # Light mode after `[confidencial]`: only read-only engine tools until the next turn.
@@ -1652,6 +1695,14 @@ class AgentHarness:
                             ok, output = await strict.execute_phase_tool(
                                 session_id, fn_name, parsed_args, tc_id, abort_ev
                             )
+                        elif ext_owner is not None:
+                            tool_images = []
+                            screenshot_url = ""
+                            try:
+                                ok, output = await ext_owner.execute_tool(session, fn_name, parsed_args, ws_path)
+                            except Exception as exc:  # noqa: BLE001 - the model gets the error, the turn goes on
+                                ok, output = False, f"Error en {fn_name}: {type(exc).__name__}: {exc}"
+                            save()
                         else:
                             mcp_target = self.mcp.resolve_tool_target(fn_name)
                             browser_cur_origin = self.browser.get_session_origin(session_id) if fn_name == "browser" else ""
@@ -1807,6 +1858,10 @@ class AgentHarness:
                                         ),
                                         include_project_instructions=bool(trust_info["trusted"]),
                                     )
+                                    if ext_text:
+                                        system_prompt = f"{system_prompt}\n\n{ext_text}"
+                                    if strict is not None and strict_text:
+                                        system_prompt = f"{system_prompt}\n\n{strict_text}"
                             elif fn_name == "browser":
                                 if unread_external_origin:
                                     self.browser.record_session_opened_origin(session_id, unread_external_origin)
@@ -1828,7 +1883,7 @@ class AgentHarness:
                             else:
                                 ok, output = await call_mcp(fn_name, parsed_args)
 
-                        if strict is not None and fn_name in offered_tools:
+                        if strict is not None and fn_name in offered_tools and ext_owner is None:
                             output = strict.after_call(session_id, fn_name, parsed_args, tc_id, ok, output)
 
                         ck_target = self.mcp.resolve_tool_target(fn_name)
