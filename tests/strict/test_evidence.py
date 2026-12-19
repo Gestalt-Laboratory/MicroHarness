@@ -69,3 +69,27 @@ def test_evidence_skips_excluded_dirs():
         assert changed_paths(baseline, snapshot_workspace(root)) == []
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_a_fifo_left_in_the_workspace_counts_without_being_opened(tmp_path):
+    """A check can leave a FIFO (`mkfifo`): opening it to hash it would wait forever, and refusing it would leave the
+    turn unable to present a plan. It counts by its type, without being opened."""
+    import threading
+
+    import pytest
+
+    if not hasattr(os, 'mkfifo'):
+        pytest.skip('sin FIFO en este sistema')
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src' / 'a.py').write_text('x = 1\n', encoding='utf-8')
+    before = snapshot_workspace(str(tmp_path))
+    os.mkfifo(tmp_path / 'src' / 'tubo')
+    result = {}
+    worker = threading.Thread(target=lambda: result.setdefault('after', snapshot_workspace(str(tmp_path))), daemon=True)
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive(), 'snapshot_workspace se quedó leyendo la FIFO'
+    after = result['after']
+    assert after.files['src/tubo'].startswith('special:')
+    assert changed_paths(before, after) == ['src/tubo']
+    assert 'src/tubo' in (inspect_changes(before, after, ['src/a.py']) or '')

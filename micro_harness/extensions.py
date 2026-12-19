@@ -6,12 +6,29 @@ them, per session, which of its tools to offer, which tools of their own to add,
 whether the strict mode governs the turn and which paths it protects; the engine runs their tools itself, without the
 permission prompt or the strict gate (they are the product's own, trusted code).
 
+In a strict turn the engine also asks them:
+
+- ``turn_mode``: whether the turn is a query, a change or left to the classifier («auto»); the first extension that
+  answers decides. Only a product's «auto» offers the model ``start_change`` in a query the classifier decided, to
+  turn it into a change when the person asks for one or accepts one proposed (``/consulta``, a «consulta» and the
+  agent's own «auto» setting never offer it).
+- ``check_command``: the command and environment each verification check runs with (e.g. inside a sandbox), with the
+  same working directory and timeout; it receives the environment the check would have had (the service's, or its
+  minimal part with ``strict_check_env = "minimal"``). Several extensions wrap in turn, in their order; an exception
+  fails that check with its reason.
+- ``before_verification``: awaited by ``run_verification`` before the checks run (e.g. to prepare a cache they need
+  offline); an exception fails the verification with its reason.
+- ``strict_handoff``: whether the turn resumes a handoff left in the workspace (``.context-kernel/bridge-state.json``,
+  another agent's plan in progress). A product whose workspaces no other agent hands off to says no: the file could
+  only have been written by code run in the workspace (a check), and it would start the turn past the plan, skip the
+  turn's classification and put its briefing in the model's context.
+
 The defaults change nothing, so a harness without extensions behaves exactly as before.
 """
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from micro_harness.sessions import AgentSession
 
@@ -47,6 +64,28 @@ class HarnessExtension:
         ``/`` (an existing folder written without it is taken as one too).
         """
         return []
+
+    def turn_mode(
+        self, session: AgentSession, workspace: Path, user_text: str
+    ) -> Optional[Literal["consulta", "cambio", "auto"]]:
+        """The strict turn's mode: «consulta» (read-only), «cambio» (the whole cycle) or «auto» (classified from
+        *user_text*, with ``start_change`` offered in a query); None leaves it to the agent's settings."""
+        return None
+
+    def check_command(
+        self, session: AgentSession, workspace: Path, command: list[str], cwd: str, env: dict[str, str]
+    ) -> Optional[tuple[list[str], dict[str, str]]]:
+        """The command and whole environment a verification check runs with instead of *command* (``[executable,
+        *args]``) and *env*, in *cwd* and with its timeout; None runs it unchanged."""
+        return None
+
+    async def before_verification(self, session: AgentSession, workspace: Path) -> None:
+        """Awaited by the strict mode's ``run_verification`` before its checks run."""
+        return None
+
+    def strict_handoff(self, session: AgentSession, workspace: Path) -> Optional[bool]:
+        """Whether the strict turn resumes a handoff left in the workspace; None leaves the default (it does)."""
+        return None
 
     async def execute_tool(
         self, session: AgentSession, name: str, args: dict[str, Any], workspace: Path

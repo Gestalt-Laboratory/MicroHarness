@@ -144,6 +144,11 @@ def _is_action_verb(word: str) -> bool:
     return any(folded.startswith(stem) for stem in _ES_STEMS)
 
 
+def has_question_prefix(text: str) -> bool:
+    """Whether the user marked the request as a query (``/consulta``, ``/pregunta``, ``/question``, ``/ask``)."""
+    return bool(_QUESTION_PREFIX.search(text))
+
+
 def classify_request(text: str) -> RequestClassification:
     if _QUESTION_PREFIX.search(text):
         return RequestClassification('question', 'prefijo de consulta')

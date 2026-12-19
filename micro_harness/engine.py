@@ -54,7 +54,7 @@ from micro_harness.secrets import (
 from micro_harness.sessions import AgentSession, SessionStore, stamp_message
 from micro_harness.skills import SKILL_TOOL_SCHEMA, SkillStore, execute_skill_tool
 from micro_harness.strict.service import StrictConfig, StrictHarness, mcp_tool_prefix
-from micro_harness.strict.verification import VerificationCheck
+from micro_harness.strict.verification import CheckCommandHook, VerificationCheck
 from micro_harness.tools import CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
 
 
@@ -167,6 +167,9 @@ class AgentConfig(BaseModel):
     # Strict budget overrides (0: the defaults): context cap in tokens and tool-output truncation in characters.
     strict_max_session_tokens: int = 0
     strict_max_tool_output_chars: int = 0
+    # After this many failed verifications in a row that fail the same way in a turn, the strict cycle stops: no more
+    # writes, verifications or closing, and the agent explains what fails (0: never).
+    strict_repeat_failure_limit: int = 0
     # Name of the Context Kernel MCP server in mcp_servers.json.
     ck_server_name: str = "context-kernel"
     # NDA session: only honoured with a verified local model endpoint — loopback AND a provider declared as a local
@@ -266,6 +269,43 @@ class AgentHarness:
                 if isinstance(raw, str) and raw.strip() and raw not in paths:
                     paths.append(raw)
         return paths
+
+    def strict_turn_mode_for(self, session: AgentSession, workspace: Path, user_text: str) -> Optional[str]:
+        """The strict turn's mode an extension chose (`HarnessExtension.turn_mode`), or None for the agent's setting."""
+        for ext in self.extensions:
+            choice = ext.turn_mode(session, workspace, user_text)
+            if choice in ("consulta", "cambio", "auto"):
+                return choice
+        return None
+
+    def strict_handoff_for(self, session: AgentSession, workspace: Path) -> bool:
+        """Whether the strict turn resumes a handoff left in the workspace: no if any extension says no."""
+        return all(ext.strict_handoff(session, workspace) is not False for ext in self.extensions)
+
+    def strict_check_hooks(
+        self, session: AgentSession, workspace: Path
+    ) -> tuple[Optional[CheckCommandHook], Optional[Callable[[], Awaitable[None]]]]:
+        """The extensions' wrapping of this session's verification checks (`HarnessExtension.check_command` and
+        `before_verification`), bound to the session; None for each one no extension overrides."""
+        wrappers = [e for e in self.extensions if type(e).check_command is not HarnessExtension.check_command]
+        preparers = [
+            e for e in self.extensions if type(e).before_verification is not HarnessExtension.before_verification
+        ]
+
+        def wrap(command: list[str], cwd: str, env: dict[str, str]) -> Optional[tuple[list[str], dict[str, str]]]:
+            changed = False
+            for ext in wrappers:
+                result = ext.check_command(session, workspace, list(command), cwd, dict(env))
+                if result is not None:
+                    wrapped, wrapped_env = result
+                    command, env, changed = list(wrapped), dict(wrapped_env), True
+            return (command, env) if changed else None
+
+        async def prepare() -> None:
+            for ext in preparers:
+                await ext.before_verification(session, workspace)
+
+        return (wrap if wrappers else None), (prepare if preparers else None)
 
     async def _run_extension_tool(
         self,
@@ -478,6 +518,7 @@ class AgentHarness:
                 cfg.strict_max_session_tokens,
                 cfg.strict_max_tool_output_chars,
                 cfg.strict_check_env,
+                cfg.strict_repeat_failure_limit,
             ],
             sort_keys=True,
             default=str,
@@ -501,6 +542,7 @@ class AgentHarness:
                 context_server=cfg.ck_server_name or "context-kernel",
                 require_context=cfg.strict_require_context,
                 check_env=cfg.strict_check_env,
+                repeat_failure_limit=max(0, int(cfg.strict_repeat_failure_limit or 0)),
             )
             if not cfg.strict_require_context:
                 # No engine: nothing to inject at the turn's start nor to fill in engine calls.
@@ -606,6 +648,7 @@ class AgentHarness:
             next_cfg.workspace_dir = self.default_workspace
         next_cfg.max_steps = max(1, min(100, int(next_cfg.max_steps)))
         next_cfg.max_tokens = max(256, min(262144, int(next_cfg.max_tokens)))
+        next_cfg.strict_repeat_failure_limit = max(0, int(next_cfg.strict_repeat_failure_limit))
         with self._lock:
             prev_override_url = _normalize_url(self._config.base_url_override)
             next_override_url = _normalize_url(next_cfg.base_url_override)
@@ -1587,6 +1630,9 @@ class AgentHarness:
 
         tools, mcp_warnings = await self.collect_tools()
         tools = self.extension_tools(session, ws_path, tools)
+        # Without the strict mode's tools: each step adds the ones its turn offers then (`turn_tool_schemas`).
+        base_tools = tools
+        turn_mode: Optional[str] = None
         if strict_on:
             strict = self.strict_for(cfg, ep)
             tool_names = {str((t.get("function") or {}).get("name") or "") for t in tools if isinstance(t, dict)}
@@ -1601,6 +1647,8 @@ class AgentHarness:
                 self.sessions.save_session(session)
                 yield {"type": "error", "error": error}
                 return
+            turn_mode = self.strict_turn_mode_for(session, ws_path, user_message)
+            # The system prompt lists the phase tools every turn has; `start_change` comes and goes with the turn.
             tools = [*tools, *strict.tool_schemas()]
         trust_info = self.get_workspace_trust(str(ws_path))
         skills_catalog = (
@@ -1623,9 +1671,10 @@ class AgentHarness:
             system_prompt = f"{system_prompt}\n\n{ext_text}"
         strict_text = ""
         if strict is not None:
-            strict_text = strict.system_prompt(session_id, str(ws_path))
+            strict_text = strict.system_prompt(session_id, str(ws_path), turn_mode=turn_mode)
             if strict_text:
                 system_prompt = f"{system_prompt}\n\n{strict_text}"
+            check_command, before_verification = self.strict_check_hooks(session, ws_path)
             start = await strict.begin_turn(
                 session_id,
                 str(ws_path),
@@ -1633,6 +1682,10 @@ class AgentHarness:
                 call_mcp,
                 server_context=server_context,
                 protected_paths=self.strict_protected_paths(session, ws_path),
+                turn_mode=turn_mode,
+                check_command=check_command,
+                before_verification=before_verification,
+                handoff=self.strict_handoff_for(session, ws_path),
             )
             # The context precedes the user's request, as reference material: the request stays last.
             at = len(session.messages) - 1
@@ -1684,6 +1737,14 @@ class AgentHarness:
 
                     yield {"type": "step_start", "step": step, "max_steps": cfg.max_steps}
 
+                    step_tools = tools
+                    if strict is not None:
+                        # The phase tools the turn offers now (`start_change` only while a query may become a change).
+                        step_tools = [*base_tools, *strict.turn_tool_schemas(session_id)]
+                        offered_tools = {
+                            str((t.get("function") or {}).get("name") or "") for t in step_tools if isinstance(t, dict)
+                        }
+
                     step_res: dict[str, Any] = {}
                     for attempt in range(2):
                         include_user_imgs = multimodal_supported
@@ -1695,7 +1756,7 @@ class AgentHarness:
                                 include_tool_images=include_tool_imgs,
                             )
                             stream_iter = self._stream_anthropic_completion(
-                                client, ep, system_prompt, api_msgs, tools, cfg, abort_ev
+                                client, ep, system_prompt, api_msgs, step_tools, cfg, abort_ev
                             )
                         else:
                             sanitized, used_images = self._sanitize_history_for_api(
@@ -1715,8 +1776,8 @@ class AgentHarness:
                                 "temperature": cfg.temperature,
                                 "max_tokens": cfg.max_tokens,
                             }
-                            if tools:
-                                payload["tools"] = tools
+                            if step_tools:
+                                payload["tools"] = step_tools
                                 payload["tool_choice"] = "auto"
                             stream_iter = self._stream_completion(client, ep, payload, abort_ev)
 

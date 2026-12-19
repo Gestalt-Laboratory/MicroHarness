@@ -19,7 +19,10 @@ class WorkspaceSnapshot:
 
 
 def snapshot_workspace(workspace: str) -> WorkspaceSnapshot:
-    """Hash del contenido y permisos. No sigue symlinks ni almacena texto de los archivos."""
+    """Hash del contenido y permisos. No sigue symlinks ni almacena texto de los archivos.
+
+    Un fichero especial (una tubería FIFO, un socket o un dispositivo, que puede dejar el código que ejecuta una
+    comprobación) cuenta por su tipo y permisos, sin abrirlo: leer una FIFO se queda esperando para siempre."""
     files: dict[str, str] = {}
 
     def visit(directory: str, prefix: str) -> None:
@@ -42,7 +45,8 @@ def snapshot_workspace(workspace: str) -> WorkspaceSnapshot:
                         digest.update(block)
                 files[relative] = f'{st.st_mode}:{digest.hexdigest()}'
             else:
-                raise ValueError(f'Tipo de archivo no verificable: {relative}')
+                # Sin abrirlo: su contenido no es un dato del espacio de trabajo, pero que aparezca o cambie sí.
+                files[relative] = f'special:{st.st_mode}'
 
     root = os.path.abspath(workspace)
     visit(root, '')

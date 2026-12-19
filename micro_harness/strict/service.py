@@ -5,19 +5,25 @@ Port of the dsh adapters of Context Kernel's strict harness (``phase-machine``, 
 (``engine.AgentHarness.run_turn``) calls it at fixed points of a turn:
 
 - ``begin_turn`` before the first step: resets the cycle, resumes a handoff, classifies the request (query or change),
-  runs the initial ``get_context`` with the user's words and returns the messages to inject before the request.
+  runs the initial ``get_context`` with the user's words and returns the messages to inject before the request. A
+  product may set the turn's mode and wrap the checks (``HarnessExtension.turn_mode``, ``check_command`` and
+  ``before_verification``).
 - ``system_prompt`` for the static protocol, profile and requirements sections.
-- ``tool_schemas`` / ``is_phase_tool`` / ``execute_phase_tool`` for ``submit_plan``, ``read_requirements``,
-  ``run_verification``, ``complete_registration`` and ``decline_change``.
+- ``turn_tool_schemas`` / ``is_phase_tool`` / ``execute_phase_tool`` for ``submit_plan``, ``read_requirements``,
+  ``run_verification``, ``complete_registration``, ``decline_change`` and, only in a query turn a product left to the
+  classifier, ``start_change``.
 - ``prepare_call`` before every model tool call: fills the engine's ``workspace``/``projects`` and returns the
-  denial of the gate (repeated reads, phases, scope, protected files, NDA lock) or of the technical profile.
+  denial of the gate (repeated reads, phases, scope, protected files, NDA lock, a cycle stopped after repeated
+  identical failures) or of the technical profile.
 - ``after_call`` after it: marks the context loaded, locks the turn on a ``[confidencial]`` refusal, invalidates a
-  verification, deduplicates packages, adds exploration notes, truncates the output and writes the audit.
+  verification (or reopens a closed cycle), deduplicates packages, adds exploration notes, truncates the output and
+  writes the audit.
 - ``before_step`` (budget) and ``on_stop`` (the stop gate that keeps an unfinished change open).
 """
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import re
@@ -43,6 +49,11 @@ from micro_harness.strict.handoff import DEFAULT_BRIDGE_STATE_FILE, load_handoff
 from micro_harness.strict.paths import is_in_scope
 from micro_harness.strict.phases import (
     FINAL_ANSWER_RULE,
+    MUTATING_TOOLS,
+    REOPENED_AFTER_CLOSE,
+    STOPPED_DENIAL,
+    STOPPED_PHASE_TOOLS,
+    STOPPED_RULE,
     UNCHECKED_REPORT,
     PhaseState,
     approve_plan,
@@ -54,9 +65,12 @@ from micro_harness.strict.phases import (
     normalize_citation_id,
     normalize_scope_path,
     record_verification_result,
+    reopen_after_close,
+    repeated_failure_notice,
+    stop_cycle,
     stop_steer_message,
 )
-from micro_harness.strict.request_kind import classify_request
+from micro_harness.strict.request_kind import RequestClassification, classify_request, has_question_prefix
 from micro_harness.strict.requirements import (
     DEFAULT_REQUIREMENTS_DIR,
     PlanRequirementsError,
@@ -77,14 +91,30 @@ from micro_harness.strict.standards import (
     standards_checks,
     summarize_standards,
 )
-from micro_harness.strict.verification import VerificationCheck, format_report, minimal_check_env, run_verification
+from micro_harness.strict.verification import (
+    CheckCommandHook,
+    VerificationCheck,
+    VerificationReport,
+    failure_key_lines,
+    failure_signature,
+    format_report,
+    minimal_check_env,
+    run_verification,
+    signature_digest,
+)
 
 # A Context Kernel engine call: (qualified tool name, arguments) -> (ok, text).
 EngineCaller = Callable[[str, dict[str, Any]], Awaitable[tuple[bool, str]]]
 
 TurnMode = Literal["auto", "consulta", "cambio"]
+TURN_MODES: tuple[str, ...] = ("auto", "consulta", "cambio")
 CheckEnv = Literal["inherit", "minimal"]
 SHELL_TOOLS: frozenset[str] = frozenset({"bash"})
+# A product's step before the checks run (`HarnessExtension.before_verification`, bound to the turn's session).
+BeforeVerification = Callable[[], Awaitable[None]]
+START_CHANGE_RULE = "strict:start-change"
+# How long a product's step before the checks gets to clean up once the turn is stopped.
+BEFORE_CHECKS_STOP_GRACE_S = 5.0
 
 
 def mcp_tool_prefix(server_name: str) -> str:
@@ -105,6 +135,9 @@ class StrictConfig:
     max_stop_steers: int = 5
     # Commands the harness runs in VERIFY; the model cannot choose or skip them. The profile adds its own.
     checks: list[VerificationCheck] = field(default_factory=list)
+    # After this many failed verifications in a row with the same signature (`verification.failure_signature`) in a
+    # turn, the cycle stops: no more writes, verifications or closing; the agent explains instead. 0 disables it.
+    repeat_failure_limit: int = 0
     # The checks' environment: the service's own («inherit») or only its allowlisted part («minimal»,
     # `verification.minimal_check_env`: no keys or tokens of the service reach the code under test).
     check_env: CheckEnv = "inherit"
@@ -172,7 +205,24 @@ class _Session:
     # Paths the product protects this turn (`HarnessExtension.strict_protected_paths`): never written by the agent's
     # file tools, never in a plan's scope, and a change to them fails the verification.
     product_protected: list[str] = field(default_factory=list)
+    # A query turn the product left to the classifier («auto»): `start_change` may turn it into a change while it
+    # hasn't written (`wrote`).
+    change_offer: bool = False
+    wrote: bool = False
+    # The workspace is no Context Kernel project (the initial context's reason and whether the engine answered): a
+    # query that `start_change` turns into a change goes through the reduced cycle, as a change turn would.
+    outside_project: Optional[tuple[str, bool]] = None
+    # The product's wrapping of the checks this turn (`HarnessExtension.check_command`/`before_verification`).
+    check_command: Optional[CheckCommandHook] = None
+    before_verification: Optional[BeforeVerification] = None
+    # The last failed verification's signature and how many failed in a row with it (`repeat_failure_limit`).
+    failure_signature: Optional[str] = None
+    failure_count: int = 0
+    # What a phase tool adds to its audit record, by call id.
+    audit_extra: dict[str, dict[str, Any]] = field(default_factory=dict)
     handoff_active: bool = False
+    # The product turned the handoff off this turn (`begin_turn(handoff=False)`): the file is neither read nor written.
+    handoff_off: bool = False
     handoff_briefing: Optional[str] = None
     handoff_meta: dict[str, Optional[str]] = field(default_factory=dict)
     exploration: gate_mod.ExplorationState = field(default_factory=gate_mod.ExplorationState)
@@ -213,6 +263,26 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+def _function_schema(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        },
+    }
+
+
+_START_CHANGE_SCHEMA = _function_schema(
+    "start_change",
+    "Pasa este turno de CONSULTA a CAMBIO cuando la persona pide un cambio o acepta uno que le propusiste. Después "
+    "sigue el ciclo obligatorio: plan, cambios, verificación y cierre.",
+    {"reason": {"type": "string", "description": "Qué cambio pide o acepta la persona."}},
+    ["reason"],
+)
+
+
 class StrictHarness:
     """Strict-mode state of every MicroHarness session and the rules applied at each point of a turn."""
 
@@ -227,8 +297,13 @@ class StrictHarness:
 
     # ------------------------------------------------------------------ per-session state
 
-    def _initial_state(self) -> PhaseState:
-        st = PhaseState(require_context=self.cfg.require_context, read_only=self.cfg.turn_mode == "consulta")
+    def _turn_mode(self, turn_mode: Optional[str]) -> str:
+        """The turn's mode: the product's (`HarnessExtension.turn_mode`) when it chose one, else the configured."""
+        return turn_mode if turn_mode in TURN_MODES else self.cfg.turn_mode
+
+    def _initial_state(self, turn_mode: Optional[str] = None) -> PhaseState:
+        mode = self._turn_mode(turn_mode)
+        st = PhaseState(require_context=self.cfg.require_context, read_only=mode == "consulta")
         if not st.require_context:
             st.context_loaded = True
             st.phase = "plan"
@@ -306,11 +381,11 @@ class StrictHarness:
         if not st.read_only and st.phase in ("execute", "verify", "register") and sess.baseline is None:
             try:
                 sess.baseline = snapshot_workspace(sess.workspace)
-            except OSError:
+            except (OSError, ValueError):
                 pass  # submit_plan/run_verification handle it
 
     def _persist_handoff(self, sess: _Session) -> None:
-        if not sess.handoff_active and not self.cfg.persist_handoff:
+        if sess.handoff_off or (not sess.handoff_active and not self.cfg.persist_handoff):
             return
         try:
             save_handoff_file(
@@ -328,18 +403,23 @@ class StrictHarness:
 
     # ------------------------------------------------------------------ prompt
 
-    def system_prompt(self, session_id: str, workspace: str) -> str:
-        """The static strict sections of the system prompt (no current phase: the provider's prefix cache survives)."""
+    def system_prompt(self, session_id: str, workspace: str, turn_mode: Optional[str] = None) -> str:
+        """The static strict sections of the system prompt (no current phase: the provider's prefix cache survives).
+
+        ``turn_mode``: the mode a product chose for this turn (as passed to ``begin_turn``); None, the configured."""
         sess = self._session(session_id, workspace)
-        parts = [self._policy_text(), summarize_standards(self._standards(sess))]
-        if self.cfg.turn_mode != "consulta":
+        mode = self._turn_mode(turn_mode)
+        parts = [self._policy_text(mode, start_change=turn_mode == "auto"), summarize_standards(self._standards(sess))]
+        if mode != "consulta":
             parts.append(summarize_requirements(self._requirements(sess)))
         return "\n\n".join(p for p in parts if p)
 
-    def _policy_text(self) -> str:
+    def _policy_text(self, turn_mode: Optional[str] = None, start_change: bool = False) -> str:
+        """The protocol for the turn's mode; ``start_change``: a query may become a change (``start_change``)."""
         ctx_tool = self.cfg.context_tool
         prefix = self.cfg.tool_prefix
-        if self.cfg.turn_mode == "consulta":
+        mode = self._turn_mode(turn_mode)
+        if mode == "consulta":
             return (
                 "Consulta de solo lectura. Usa el contexto del motor; si te falta algo puedes leer y buscar en el "
                 "repositorio (read, grep, glob) sin presentar un plan. No se permite editar. Responde directamente al "
@@ -349,13 +429,23 @@ class StrictHarness:
                 "un plan. No se permite editar. Responde directamente al terminar."
             )
         lines = ["## Protocolo Estricto de Contexto (Context Kernel)"]
-        if self.cfg.turn_mode == "auto":
+        if mode == "auto":
             where = "(`modo=` en «[KAG/CAG Snapshot]»)" if self.cfg.require_context else "(«[Modo del turno]»)"
+            query = (
+                "CONSULTA (solo lectura): usa el contexto del motor; si te falta algo lee y busca (read, grep, glob) sin "
+                "plan; no se permite editar; responde directamente. "
+            )
             lines += [
                 f"Cada turno es una CONSULTA o un CAMBIO; el harness lo indica al comienzo del turno {where}.",
-                "CONSULTA (solo lectura): usa el contexto del motor; si te falta algo lee y busca (read, grep, glob) sin "
-                "plan; no se permite editar; responde directamente. Si el usuario pide modificar algo, explícale que el "
-                "turno es de consulta y que repita la petición empezando por `/cambio`.",
+                query
+                + (
+                    "Si la persona pide un cambio, o acepta uno que le propusiste, llama a `start_change` con el motivo: "
+                    "el turno pasa a CAMBIO y sigues el ciclo obligatorio. Si `start_change` no está entre tus "
+                    "herramientas, no cambies nada y explícale que en este turno no se puede."
+                    if start_change
+                    else "Si el usuario pide modificar algo, explícale que el turno es de consulta y que repita la "
+                    "petición empezando por `/cambio`."
+                ),
                 "CAMBIO: sigue el ciclo obligatorio.",
             ]
         lines.append("Ciclo obligatorio:")
@@ -399,6 +489,10 @@ class StrictHarness:
         call_engine: Optional[EngineCaller],
         server_context: str = "",
         protected_paths: Optional[Sequence[str]] = None,
+        turn_mode: Optional[str] = None,
+        check_command: Optional[CheckCommandHook] = None,
+        before_verification: Optional[BeforeVerification] = None,
+        handoff: bool = True,
     ) -> TurnStart:
         """Start a turn: a fresh cycle, the handoff, the request kind and the initial context.
 
@@ -407,24 +501,41 @@ class StrictHarness:
         model is told where it is.
 
         ``protected_paths``: workspace-relative paths a product protects this turn besides the profile and the
-        requirements (``HarnessExtension.strict_protected_paths``)."""
+        requirements (``HarnessExtension.strict_protected_paths``).
+
+        ``turn_mode``: the mode a product chose for this turn (``HarnessExtension.turn_mode``); None keeps the
+        configured one. Only a product's «auto» offers ``start_change`` in a query the classifier decided (not one
+        marked ``/consulta``): the configured «auto» keeps today's answer, repeating the request with ``/cambio``.
+
+        ``check_command`` / ``before_verification``: the product's wrapping of this turn's checks
+        (``HarnessExtension.check_command`` and ``before_verification``, bound to the session).
+
+        ``handoff``: whether to resume a handoff left in the workspace (``HarnessExtension.strict_handoff``); without
+        it the file is neither read nor written this turn."""
         sess = self._session(session_id, workspace)
         fresh = _Session(workspace=workspace, state=sess.state)
         sess.__dict__.update({k: v for k, v in fresh.__dict__.items() if k not in ("state", "call_seq")})
-        sess.state.reset(self._initial_state())
+        mode = self._turn_mode(turn_mode)
+        sess.state.reset(self._initial_state(mode))
         sess.product_protected = _protected_entries(protected_paths, workspace)
+        sess.check_command = check_command
+        sess.before_verification = before_verification
         st = sess.state
         out = TurnStart()
 
-        self._hydrate_from_handoff(sess)
-        if self.cfg.turn_mode == "auto" and not sess.handoff_active:
+        sess.handoff_off = not handoff
+        if handoff:
+            self._hydrate_from_handoff(sess)
+        if mode == "auto" and not sess.handoff_active:
             sess.request_kind = classify_request(user_text)
             st.read_only = sess.request_kind.kind == "question"
+            sess.change_offer = turn_mode == "auto" and st.read_only and not has_question_prefix(user_text)
         self._selection(sess, session_id, user_text)
 
         injected: list[str] = []
 
         def lock(reason: str) -> None:
+            sess.change_offer = False  # a query the engine imposed: no change may follow in this turn
             if self.confidential:
                 # The confidential session's engine refused a normal project whose embeddings aren't local: its model
                 # is local, so there is nothing to lock: a query without context, as outside every project.
@@ -458,6 +569,7 @@ class StrictHarness:
                 injected.append(f"[Proyectos confidenciales omitidos] {initial['confidential_omitted']}")
             if initial.get("no_project") is not None:
                 reason = initial["no_project"]
+                sess.outside_project = (reason, bool(initial.get("unavailable")))
                 became = self._outside_project(
                     sess, f"el workspace no es un proyecto de Context Kernel. {reason}", bool(initial.get("unavailable"))
                 )
@@ -628,6 +740,11 @@ class StrictHarness:
         st = sess.state
         if tool_name.startswith(self.cfg.tool_prefix):
             args = self._engine_args(sess, session_id, tool_name, args)
+        refused = self._phase_refusal(sess, tool_name)
+        if refused is not None:
+            rule, message = refused
+            self._note_decision(sess, call_id, rule, "denegado", message)
+            return args, message
         if tool_name in self._phase_tool_names():
             return args, None
         repeated = gate_mod.repeat_denial(
@@ -653,6 +770,24 @@ class StrictHarness:
             self._note_decision(sess, call_id, rule, "denegado", message)
             return args, message
         return args, None
+
+    def _phase_refusal(self, sess: _Session, tool_name: str) -> Optional[tuple[str, str]]:
+        """(rule, message) when the cycle's own state refuses the call: a write, a verification or a closing in a
+        cycle stopped after repeated identical failures, or ``start_change`` where it isn't offered."""
+        if sess.state.stopped is not None and (tool_name in MUTATING_TOOLS or tool_name in STOPPED_PHASE_TOOLS):
+            return STOPPED_RULE, STOPPED_DENIAL
+        if tool_name == "start_change" and not self._change_available(sess):
+            return START_CHANGE_RULE, (
+                "El turno ya es un cambio: sigue el ciclo."
+                if not sess.state.read_only
+                else "`start_change` no está disponible en este turno: no cambies nada y explícale a la persona que en "
+                "este turno no se puede."
+            )
+        return None
+
+    def _change_available(self, sess: _Session) -> bool:
+        st = sess.state
+        return sess.change_offer and st.read_only and st.confidential_lock is None and not sess.wrote
 
     def _standards_guard(self, sess: _Session, tool_name: str, args: dict[str, Any]) -> Optional[tuple[str, str]]:
         st = sess.state
@@ -696,10 +831,18 @@ class StrictHarness:
         sess = self._session(session_id)
         st = sess.state
         sess.stop_steers = 0  # any tool call is progress: it refills the stop gate's allowance
+        reopened = False
         if tool_name.startswith(self.cfg.tool_prefix):
             self._track_engine_result(sess, tool_name, ok, output)
         elif ok:
-            invalidate_verification(st, tool_name)
+            if tool_name in MUTATING_TOOLS:
+                sess.wrote = True
+            reopened = reopen_after_close(st, tool_name)
+            if reopened:
+                sess.verified_snapshot = None
+                self._persist_handoff(sess)
+            else:
+                invalidate_verification(st, tool_name)
         text = output
         if ok and self.cfg.dedupe_context and tool_name == self.cfg.context_tool:
             deduped = kag.dedupe_package(text, sess.delivered_items)
@@ -713,6 +856,9 @@ class StrictHarness:
                 text = f"{text}\n[Harness] {note}"
         if tool_name != self.cfg.context_tool:
             text, _ = budget_mod.truncate_text(text, self.cfg.max_tool_output_chars)
+        if reopened:
+            # After the truncation, so the model always reads it.
+            text = f"{text}\n{REOPENED_AFTER_CLOSE}"
         self._audit(sess, tool_name, call_id, ok, output)
         return text
 
@@ -721,6 +867,7 @@ class StrictHarness:
             return
         decision = sess.decisions.pop(str(call_id), None)
         record = audit_mod.build_audit_record(tool_name, call_id, ok, output, sess.state.phase, decision)
+        record.update(sess.audit_extra.pop(str(call_id), {}))
         if tool_name == "submit_plan" and "decision" not in record:
             plan = self._plan_record(sess)
             if plan is not None:
@@ -764,7 +911,7 @@ class StrictHarness:
         """The turn's strict state for the UI."""
         sess = self._session(session_id)
         st = sess.state
-        return {
+        event: dict[str, Any] = {
             "type": "strict_state",
             "phase": st.phase,
             "read_only": st.read_only,
@@ -776,27 +923,39 @@ class StrictHarness:
             "no_project": st.no_project,
             "request_kind": sess.request_kind.kind if sess.request_kind else None,
         }
+        if self.cfg.repeat_failure_limit > 0:
+            event["stopped"] = st.stopped is not None
+        return event
 
     # ------------------------------------------------------------------ phase tools
 
     @staticmethod
     def _phase_tool_names() -> tuple[str, ...]:
-        return ("submit_plan", "read_requirements", "run_verification", "complete_registration", "decline_change")
+        return (
+            "submit_plan",
+            "read_requirements",
+            "run_verification",
+            "complete_registration",
+            "decline_change",
+            "start_change",
+        )
 
     def is_phase_tool(self, name: str) -> bool:
         return name in self._phase_tool_names()
 
+    def turn_tool_schemas(self, session_id: str) -> list[dict[str, Any]]:
+        """The phase tools this session's turn offers now: ``tool_schemas`` plus ``start_change`` while a query may
+        become a change (a product's «auto» turn the classifier made a query, that hasn't written)."""
+        sess = self._sessions.get(session_id)
+        schemas = self.tool_schemas()
+        if sess is not None and self._change_available(sess):
+            schemas.append(copy.deepcopy(_START_CHANGE_SCHEMA))
+        return schemas
+
     @staticmethod
     def tool_schemas() -> list[dict[str, Any]]:
-        def fn(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
-            return {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": description,
-                    "parameters": {"type": "object", "properties": properties, "required": required},
-                },
-            }
+        """The phase tools every strict turn offers (``turn_tool_schemas`` adds the ones that depend on the turn)."""
+        fn = _function_schema
 
         strings = {"type": "array", "items": {"type": "string"}}
         return [
@@ -878,6 +1037,9 @@ class StrictHarness:
         abort_event: Optional[asyncio.Event] = None,
     ) -> tuple[bool, str]:
         sess = self._session(session_id)
+        refused = self._phase_refusal(sess, name)
+        if refused is not None:
+            return False, refused[1]
         if name == "submit_plan":
             return self._submit_plan(sess, session_id, args, call_id)
         if name == "read_requirements":
@@ -888,12 +1050,69 @@ class StrictHarness:
             )
             return True, text
         if name == "run_verification":
-            return await self._run_verification(sess, abort_event)
+            return await self._run_verification(sess, abort_event, call_id)
         if name == "complete_registration":
             return self._complete_registration(sess, args)
         if name == "decline_change":
             return self._decline(sess, args)
+        if name == "start_change":
+            return self._start_change(sess, args, call_id)
         return False, f"Herramienta de fase desconocida: {name}"
+
+    def _start_change(self, sess: _Session, args: dict[str, Any], call_id: str) -> tuple[bool, str]:
+        """Turn this query into a change, from the phase a change starts in with the current settings."""
+        reason = str(args.get("reason") or "").strip()
+        if not reason:
+            message = "Indica en `reason` qué cambio pide o acepta la persona."
+            self._note_decision(sess, call_id, START_CHANGE_RULE, "rechazado", message)
+            return False, message
+        st = sess.state
+        fresh = self._initial_state("cambio")
+        # The context this query already loaded counts for the change: the plan may cite its notes.
+        fresh.delivered_notes = set(st.delivered_notes)
+        fresh.context_calls = st.context_calls
+        if st.context_loaded and not fresh.context_loaded:
+            fresh.context_loaded = True
+            fresh.phase = "plan"
+        st.reset(fresh)
+        sess.request_kind = RequestClassification(kind="change", reason=f"start_change: {reason[:200]}")
+        sess.baseline = None
+        sess.verified_snapshot = None
+        sess.plan_specs = None
+        sess.plan_governance = None
+        sess.stop_steers = 0
+        notice: Optional[str] = None
+        if sess.outside_project is not None:
+            # A change in a workspace that is no project: the reduced cycle, as a change turn there.
+            outside_reason, unavailable = sess.outside_project
+            self._outside_project(sess, f"el workspace no es un proyecto de Context Kernel. {outside_reason}", unavailable)
+            notice = kag.no_project_change_notice(outside_reason)
+        sess.audit_extra[str(call_id)] = {"start_change": {"reason": reason[: audit_mod.MAX_REASON_CHARS]}}
+        close = (
+            "verifica con `run_verification` y cierra con `complete_registration` (note_ids: [])"
+            if not st.require_context
+            else f"verifica con `run_verification`, registra en el vault (`{self.cfg.tool_prefix}remember`/"
+            f"`{self.cfg.tool_prefix}mark_stale`) y cierra con `complete_registration`"
+        )
+        if notice is not None:
+            steps = notice
+        elif st.phase == "understand":
+            steps = (
+                f"Llama a `{self.cfg.context_tool}` con la petición de la persona como consulta, aprueba el alcance con "
+                f"`submit_plan`, edita sólo esos ficheros, {close}."
+            )
+        else:
+            cite = "citando las notas del motor que lo fundamentan" if st.require_context else "con citations: []"
+            steps = (
+                f"Aprueba el alcance con `submit_plan` ({cite}; si el proyecto tiene requisitos, los que cubre en "
+                f"`requirements`), edita sólo esos ficheros, {close}."
+            )
+        parts = [f"Turno pasado a CAMBIO. Fase -> {st.phase.upper()}. {steps}"]
+        if st.confidential_lock is None:
+            turn_reqs = turn_requirements_text(self._requirements(sess), sess.selection)
+            if turn_reqs:
+                parts.append(turn_reqs)
+        return True, "\n\n".join(parts)
 
     def _submit_plan(self, sess: _Session, session_id: str, args: dict[str, Any], call_id: str) -> tuple[bool, str]:
         st = sess.state
@@ -943,7 +1162,7 @@ class StrictHarness:
         if not st.read_only and sess.baseline is None:
             try:
                 sess.baseline = snapshot_workspace(sess.workspace)
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 return False, f"No se pudo registrar el estado inicial: {exc}"
         err = approve_plan(st, summary, scope_files, citations)
         if err:
@@ -964,7 +1183,9 @@ class StrictHarness:
             f"Plan aprobado. Fase -> EXECUTE. Archivos en alcance: {', '.join(st.scope_files)}.{covered}{added_notice}"
         )
 
-    async def _run_verification(self, sess: _Session, abort_event: Optional[asyncio.Event]) -> tuple[bool, str]:
+    async def _run_verification(
+        self, sess: _Session, abort_event: Optional[asyncio.Event], call_id: str = ""
+    ) -> tuple[bool, str]:
         st = sess.state
         if st.read_only:
             return False, "La consulta de solo lectura no requiere verificación."
@@ -973,9 +1194,11 @@ class StrictHarness:
         standards = self._standards(sess)
         if standards.kind == "invalid":
             record_verification_result(st, False)
-            return False, (
+            return False, self._failed(
+                sess,
+                call_id,
                 f"Verificación imposible: el perfil técnico `{standards.path}` no es válido ({standards.error}). Debe "
-                "corregirlo una persona."
+                "corregirlo una persona.",
             )
         baseline = sess.baseline
         try:
@@ -992,15 +1215,19 @@ class StrictHarness:
             )
             if problem:
                 record_verification_result(st, False)
-                return False, f"Verificación fallida. {problem}"
-        except OSError as exc:
+                return False, self._failed(sess, call_id, f"Verificación fallida. {problem}")
+        except (OSError, ValueError) as exc:
             record_verification_result(st, False)
-            return False, f"No se pudo inspeccionar el cambio: {exc}"
+            return False, self._failed(sess, call_id, f"No se pudo inspeccionar el cambio: {exc}")
         sess.verified_snapshot = None
         st.phase = "verify"
+        prepared = await self._before_checks(sess, abort_event)
+        if prepared:
+            record_verification_result(st, False)
+            return False, self._failed(sess, call_id, f"Verificación fallida: {prepared}")
         checks = [*self.cfg.checks, *standards_checks(standards)]
         env = minimal_check_env(os.environ) if self.cfg.check_env == "minimal" else None
-        report = await run_verification(checks, sess.workspace, abort_event, env)
+        report = await run_verification(checks, sess.workspace, abort_event, env, sess.check_command)
         # Outside every project there is nothing to verify with: the change passes, pending human review.
         unchecked = not checks and st.no_project is not None
         if unchecked:
@@ -1008,6 +1235,7 @@ class StrictHarness:
         coverage = requirement_coverage(self._requirements(sess), st.requirements, report.results)
         coverage_text = format_coverage(coverage, st.requirements_justification)
         evidence = ""
+        written: list[str] = []
         head = UNCHECKED_REPORT if unchecked else format_report(report, len(checks))
         try:
             after = snapshot_workspace(sess.workspace)
@@ -1025,14 +1253,20 @@ class StrictHarness:
                 sess.verified_snapshot = after
                 sess.verified_coverage = list(coverage)
                 sess.verified_report = "\n".join(p for p in (head, coverage_text, evidence) if p)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             report.passed = False
             evidence = f"No se pudo certificar el estado final: {exc}"
         record_verification_result(st, report.passed)
         self._persist_handoff(sess)
+        body = "\n".join(p for p in (head, coverage_text, evidence) if p)
         if not report.passed:
             nxt = "Fase -> EXECUTE. Corrige los fallos y vuelve a llamar a `run_verification`."
-        elif st.no_project is not None:
+            stop = self._count_failure(
+                sess, call_id, *self._report_signature(report, sess.workspace, written, head, evidence)
+            )
+            return False, f"{body}\n\n{stop or nxt}"
+        sess.failure_signature, sess.failure_count = None, 0
+        if st.no_project is not None:
             nxt = (
                 "Fase -> REGISTER. Sin proyecto no hay vault: cierra con `complete_registration` (note_ids: []) y dile "
                 "al usuario qué cambiaste y que lo revise."
@@ -1042,8 +1276,78 @@ class StrictHarness:
                 f"Fase -> REGISTER. Registra el cambio en el vault (`{self.cfg.tool_prefix}remember`/"
                 f"`{self.cfg.tool_prefix}mark_stale`) y llama a `complete_registration`."
             )
-        body = "\n".join(p for p in (head, coverage_text, evidence) if p)
         return report.passed, f"{body}\n\n{nxt}"
+
+    async def _before_checks(self, sess: _Session, abort_event: Optional[asyncio.Event]) -> str:
+        """Await the product's step before the checks (``before_verification``); why it failed, or ``""``."""
+        hook = sess.before_verification
+        if hook is None:
+            return ""
+        try:
+            task = asyncio.ensure_future(hook())
+        except Exception as exc:  # noqa: BLE001 - a product's hook: its failure is the verification's, never the turn's
+            return f"no se pudo preparar la verificación ({type(exc).__name__}: {exc})."
+        stop = asyncio.ensure_future(abort_event.wait()) if abort_event is not None else None
+        try:
+            await asyncio.wait({task} if stop is None else {task, stop}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        finally:
+            if stop is not None:
+                stop.cancel()
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=BEFORE_CHECKS_STOP_GRACE_S)
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())  # its outcome is never left unread
+            return "se canceló mientras se preparaba."
+        if task.cancelled():
+            return "se canceló mientras se preparaba."
+        exc = task.exception()
+        if exc is None:
+            return ""
+        if not isinstance(exc, Exception):
+            raise exc
+        return f"no se pudo preparar la verificación ({type(exc).__name__}: {exc})."
+
+    @staticmethod
+    def _report_signature(
+        report: VerificationReport, workspace: str, written: list[str], head: str, evidence: str
+    ) -> tuple[str, str]:
+        """(signature, summary) of a failed verification whose checks ran."""
+        signature = failure_signature(report, workspace)
+        failing = [r for r in report.results if not r.passed]
+        summary = "; ".join(f"`{r.name}`{', tiempo agotado' if r.timed_out else ''}" for r in failing)
+        if written:
+            signature += f"\n## escrituras: {', '.join(written)}"
+            summary = "; ".join(p for p in (summary, "las comprobaciones escriben en la carpeta del proyecto") if p)
+        if not signature.strip():
+            signature = "\n".join(failure_key_lines(f"{head}\n{evidence}", workspace))
+        return signature, summary
+
+    def _failed(self, sess: _Session, call_id: str, text: str) -> str:
+        """A verification that failed before its checks ran: ``text``, plus the stop when it repeats."""
+        summary = text.splitlines()[0][:160] if text else ""
+        stop = self._count_failure(sess, call_id, "\n".join(failure_key_lines(text, sess.workspace)), summary)
+        return f"{text}\n\n{stop}" if stop else text
+
+    def _count_failure(self, sess: _Session, call_id: str, signature: str, summary: str) -> Optional[str]:
+        """Count a failed verification against ``repeat_failure_limit``; the stop notice when it is reached."""
+        limit = self.cfg.repeat_failure_limit
+        if limit <= 0:
+            return None
+        if signature == sess.failure_signature:
+            sess.failure_count += 1
+        else:
+            sess.failure_signature, sess.failure_count = signature, 1
+        record: dict[str, Any] = {"signature": signature_digest(signature), "count": sess.failure_count, "limit": limit}
+        notice: Optional[str] = None
+        if sess.failure_count >= limit:
+            notice = repeated_failure_notice(sess.failure_count, summary)
+            stop_cycle(sess.state, notice)
+            record["stopped"] = True
+        sess.audit_extra[str(call_id)] = {"repeat_failure": record}
+        return notice
 
     def _complete_registration(self, sess: _Session, args: dict[str, Any]) -> tuple[bool, str]:
         st = sess.state
@@ -1055,7 +1359,7 @@ class StrictHarness:
                     st.verified_passed = False
                     st.phase = "execute"
                     return False, "El estado actual no coincide con la verificación. Ejecuta run_verification otra vez."
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 st.verified_passed = False
                 st.phase = "execute"
                 return False, f"No se pudo comprobar el cierre: {exc}"
@@ -1072,7 +1376,10 @@ class StrictHarness:
         st = sess.state
         loaded = self._requirements(sess)
         known = [r.id for r in loaded.requirements] if loaded.kind == "ok" else []
-        changed = changed_paths(sess.baseline, snapshot_workspace(sess.workspace)) if sess.baseline is not None else []
+        try:
+            changed = changed_paths(sess.baseline, snapshot_workspace(sess.workspace)) if sess.baseline is not None else []
+        except (OSError, ValueError) as exc:
+            return False, f"No se pudo comprobar que no has cambiado nada: {exc}"
         reqs = [str(r) for r in args.get("requirements") or [] if isinstance(r, str)]
         err = decline_change(st, str(args.get("reason") or ""), reqs, known, changed)
         if err:

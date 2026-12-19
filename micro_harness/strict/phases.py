@@ -42,6 +42,9 @@ class PhaseState:
     no_project: Optional[str] = None
     # Set when the agent declined the requested change because the project's requirements forbid it.
     declined: Optional[DeclinedChange] = None
+    # Set (with the notice) when the verification failed the same way `repeat_failure_limit` times in a row: no
+    # write, verification or closing runs for the rest of the turn, which may end without the stop gate's notice.
+    stopped: Optional[str] = None
 
     def reset(self, fresh: "PhaseState") -> None:
         """Replace every field with ``fresh``'s (the TS ``Object.assign`` of a new turn)."""
@@ -156,6 +159,55 @@ def invalidate_verification(state: PhaseState, tool_name: str) -> bool:
     return True
 
 
+# What a change made after closing adds to the tool's output (`reopen_after_close`).
+REOPENED_AFTER_CLOSE = (
+    "[Harness] Has cambiado ficheros después de cerrar: vuelve a verificar (`run_verification`) y a cerrar "
+    "(`complete_registration`)."
+)
+
+
+def reopen_after_close(state: PhaseState, tool_name: str) -> bool:
+    """A successful workspace mutation once the cycle reached DONE reopens it in EXECUTE.
+
+    The change must be verified and closed again: the passed verification, the registered notes and a declined
+    change no longer describe the workspace. The plan's scope still bounds the writes, as in EXECUTE.
+    """
+    if tool_name not in MUTATING_TOOLS or state.phase != "done" or state.read_only:
+        return False
+    state.phase = "execute"
+    state.verified_passed = False
+    state.registered_notes = []
+    state.declined = None
+    return True
+
+
+# The tools a stopped cycle denies (rule `strict:parado`), besides every tool that writes (`MUTATING_TOOLS`).
+STOPPED_PHASE_TOOLS: frozenset[str] = frozenset({"run_verification", "complete_registration"})
+STOPPED_RULE = "strict:parado"
+
+
+def repeated_failure_notice(times: int, summary: str) -> str:
+    """What the failing verification that stops the cycle adds to its output."""
+    what = f" ({summary})" if summary else ""
+    return (
+        f"Es la {times}.ª vez seguida que la verificación falla igual{what}. Para aquí: no cambies nada más en este "
+        "turno. Explícale a la persona, en llano, qué falla, qué has probado y qué propones."
+    )
+
+
+# The denial of a write, a verification or a closing in a stopped cycle.
+STOPPED_DENIAL = (
+    "[Harness] El ciclo está parado en este turno: la verificación ha fallado varias veces seguidas igual. No cambies "
+    "nada más ni vuelvas a verificar: explícale a la persona, en llano, qué falla, qué has probado y qué propones, y "
+    "termina el turno."
+)
+
+
+def stop_cycle(state: PhaseState, notice: str) -> None:
+    """Stop the cycle for the rest of the turn: ``STOPPED_DENIAL`` for every write, verification or closing."""
+    state.stopped = notice
+
+
 def record_verification_result(state: PhaseState, passed: bool) -> Optional[str]:
     if state.phase not in ("execute", "verify"):
         return f'No se puede registrar verificación desde la fase "{state.phase}".'
@@ -176,9 +228,10 @@ def stop_steer_message(state: PhaseState, used: int, max_steers: int, context_to
     """Message that keeps a turn open while the cycle is unfinished, or None to let it stop.
 
     Every phase before DONE counts: weak models closed change tasks in UNDERSTAND/PLAN without touching a file.
-    After ``max_steers`` fruitless attempts the turn may stop, so a model that cannot comply does not loop forever.
+    After ``max_steers`` fruitless attempts the turn may stop, so a model that cannot comply does not loop forever;
+    a cycle stopped after repeated identical failures (``state.stopped``) may stop at once, to explain them.
     """
-    if state.read_only or state.phase == "done" or used >= max_steers:
+    if state.read_only or state.phase == "done" or state.stopped is not None or used >= max_steers:
         return None
     head = f"No puedes cerrar el turno todavía (fase actual: {state.phase}; aviso {used + 1}/{max_steers})."
     close = (
