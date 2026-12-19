@@ -9,6 +9,7 @@ import mimetypes
 import threading
 import time
 import uuid
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Optional
@@ -24,6 +25,9 @@ from micro_harness.context_kernel import (
     confidential_lock_denial,
     confidential_session_refusal,
     has_confidential_mark,
+    is_loopback_endpoint,
+    is_omnillm_router_endpoint,
+    is_remote_router_endpoint,
     is_verified_confidential_session,
     with_confidential_header,
     with_project_header,
@@ -217,6 +221,106 @@ class AgentHarness:
         self._strict_key: Optional[str] = None
         # Which Context Kernel project a session works on (`ck_hub.SessionProjects`), for OmniLLm's usage ledger.
         self.project_resolver: Optional[Callable[[str, str], Awaitable[str]]] = None
+        # The confidential (NDA) projects a chat consults (`ck_hub.SessionProjects.nda`): only private models for it.
+        self.nda_resolver: Optional[Callable[[str, str], Awaitable[list[str]]]] = None
+
+    @staticmethod
+    def with_session_model(ep: EndpointInfo, session: Optional[AgentSession]) -> EndpointInfo:
+        """The endpoint with the model chosen in the chat's bar, if any (the provider stays the agent's)."""
+        if session is not None and session.chosen_model:
+            return dataclasses.replace(ep, model=session.chosen_model)
+        return ep
+
+    async def session_nda(self, session_id: str, workspace: str) -> list[str]:
+        """The NDA projects this chat consults ([] without a resolver, or if it doesn't answer in time)."""
+        if self.nda_resolver is None:
+            return []
+        try:
+            return list(await asyncio.wait_for(self.nda_resolver(session_id, workspace), timeout=3.0))
+        except Exception:  # noqa: BLE001 - the router and the engine still refuse NDA material elsewhere
+            return []
+
+    async def _list_models(self, ep: EndpointInfo) -> tuple[list[dict[str, Any]], str]:
+        """What `ep` lists (`GET …/models`): [{id, backend, privacy}], or an error."""
+        if not ep.ready or not ep.base_url:
+            return [], ep.reason or "No hay un modelo configurado."
+        if ep.api_format == "anthropic":
+            return [], "Este proveedor no lista sus modelos: escribe el id."
+        base = ep.base_url.rstrip("/")
+        url = base + ("/models" if base.endswith("/v1") else "/v1/models")
+        headers = dict(ep.extra_headers or {})
+        if ep.api_key:
+            headers["Authorization"] = f"Bearer {ep.api_key}"
+        try:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+                resp = await client.get(url, headers=headers)
+            data = resp.json() if resp.status_code == 200 else {}
+        except (httpx.HTTPError, ValueError) as exc:
+            return [], f"No se pudieron leer los modelos ({type(exc).__name__})."
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return [], f"El proveedor no devolvió su lista de modelos (HTTP {resp.status_code})."
+        models: list[dict[str, Any]] = []
+        for it in items:
+            if isinstance(it, dict) and isinstance(it.get("id"), str) and it["id"].strip():
+                extra = it.get("omnillm") if isinstance(it.get("omnillm"), dict) else {}
+                models.append({
+                    "id": it["id"],
+                    "backend": str(extra.get("backend") or ""),
+                    "privacy": str(extra.get("privacy") or ""),
+                })
+        return models[:1000], ""
+
+    async def nda_models(self, ep: EndpointInfo) -> tuple[list[dict[str, Any]], str]:
+        """The models an NDA chat may use: those OmniLLm's router serves from private backends (asked as a
+        confidential request, and each one marked `privado`), or the agent's own verified local engine. Any other
+        endpoint (a cloud API, an unknown proxy) offers none."""
+        if is_omnillm_router_endpoint(ep.base_url) or is_remote_router_endpoint(ep.base_url):
+            models, error = await self._list_models(with_confidential_header(ep))
+            return [m for m in models if m.get("privacy") == "privado"], error
+        if ep.local_engine and is_loopback_endpoint(ep.base_url) and ep.model:
+            return [{"id": ep.model, "backend": "local", "privacy": "privado"}], ""
+        return [], "Este proveedor no es un router de OmniLLm ni un motor local verificado: no cumple el NDA."
+
+    async def session_models(self, session_id: str, base_endpoint: EndpointInfo) -> dict[str, Any]:
+        """The models a chat can choose: what its endpoint lists (OmniLLm's router lists its backends' models as
+        `backend/model`); in a chat with an NDA project (or a confidential session) only the private ones. Also its
+        choice, the agent's model and the NDA projects (`nda`)."""
+        session = self.sessions.get_session(session_id)
+        if session is None:
+            raise ValueError(f"Sesión no encontrada: {session_id}")
+        cfg = self.get_config()
+        ep = self.session_endpoint(self.resolve_endpoint(base_endpoint), cfg, session)
+        nda = await self.session_nda(session_id, session.workspace or "")
+        out: dict[str, Any] = {
+            "chosen": session.chosen_model, "default": ep.model, "provider": ep.provider_name, "models": [],
+            "error": "", "nda": nda,
+        }
+        if nda or cfg.ck_confidential or session.confidential:
+            out["models"], out["error"] = await self.nda_models(ep)
+            out["nda"] = nda or ["(sesión confidencial)"]
+        else:
+            out["models"], out["error"] = await self._list_models(ep)
+        return out
+
+    async def check_session_model(self, session_id: str, base_endpoint: EndpointInfo, model: str) -> str:
+        """"" if this chat may use `model` ("" = the agent's); else why not (an NDA chat: only private models)."""
+        session = self.sessions.get_session(session_id)
+        if session is None:
+            return "Sesión no encontrada"
+        nda = await self.session_nda(session_id, session.workspace or "")
+        if not nda:
+            return ""
+        ep = self.resolve_endpoint(base_endpoint)
+        effective = (model or "").strip() or ep.model
+        allowed, _ = await self.nda_models(ep)
+        if effective in {m["id"] for m in allowed}:
+            return ""
+        return (
+            f"[confidencial] {', '.join(nda)} es un proyecto NDA: este chat sólo puede usar modelos privados (los "
+            f"del router de OmniLLm que no salen de los equipos de la compañía), no «{effective}». Elige uno en el "
+            "selector de modelo."
+        )
 
     async def session_project(self, session_id: str, workspace: str) -> str:
         """The project this session works on, or "" (no resolver, the hub down or slow: never delays a turn long)."""
@@ -1247,6 +1351,11 @@ class AgentHarness:
 
         cfg = self.get_config()
         ep = self.session_endpoint(ep, cfg, session)
+        ep = self.with_session_model(ep, session)
+        refusal = await self.check_session_model(session_id, endpoint_info, session.chosen_model)
+        if refusal:
+            yield {"type": "error", "error": refusal}
+            return
         if cfg.ck_confidential or session.confidential:
             await verify_remote_router(ep)  # an OmniLLm router on another machine: is this an NDA key?
         # Verified confidential: NDA material may go to this model (and to a `CK_CONFIDENTIAL` engine).
@@ -1861,6 +1970,10 @@ class AgentHarness:
             raise RuntimeError(ep.reason or "No hay endpoint LLM disponible para compactar.")
         cfg = self.get_config()
         ep = self.session_endpoint(ep, cfg, session)
+        ep = self.with_session_model(ep, session)
+        refusal = await self.check_session_model(session_id, endpoint_info, session.chosen_model)
+        if refusal:
+            raise RuntimeError(refusal)
         ep = with_project_header(ep, await self.session_project(session_id, session.workspace or ""))
         if session.confidential:
             await verify_remote_router(ep)

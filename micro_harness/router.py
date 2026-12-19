@@ -52,6 +52,10 @@ class CreateSessionBody(BaseModel):
     workspace: str = ""
 
 
+class ChooseModelBody(BaseModel):
+    model: str = ""
+
+
 class RenameSessionBody(BaseModel):
     title: str
 
@@ -516,6 +520,27 @@ def create_agent_router(
         if sess is None:
             raise HTTPException(status_code=404, detail="Sesión no encontrada")
         return sess.model_dump(mode="json")
+
+    @router.get("/sessions/{session_id}/models")
+    async def session_models(session_id: str) -> dict[str, Any]:
+        try:
+            return await harness.session_models(session_id, endpoint_provider())
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.put("/sessions/{session_id}/model")
+    async def choose_session_model(session_id: str, body: ChooseModelBody) -> dict[str, Any]:
+        # An NDA chat only takes a private model (the agent's default is checked when a turn starts).
+        refusal = await harness.check_session_model(session_id, endpoint_provider(), body.model) if body.model.strip() else ""
+        if refusal.startswith("[confidencial]"):
+            raise HTTPException(status_code=403, detail=refusal)
+        try:
+            sess = harness.sessions.set_chosen_model(session_id, body.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Sesión no encontrada")
+        return {"id": sess.id, "chosen_model": sess.chosen_model}
 
     @router.delete("/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, bool]:

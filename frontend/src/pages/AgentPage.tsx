@@ -408,6 +408,14 @@ export const AgentPage: React.FC<AgentPageProps> = ({
     flash(`Modo de permisos: ${labels[mode]}`)
   }
 
+  const handleStrictModeChange = async (on: boolean) => {
+    if (!config) return
+    const saved = await api.agentSaveConfig({ ...config, strict_mode: on })
+    setConfig(saved)
+    setStatus(await api.agentStatus())
+    flash(on ? 'Refuerzo: estricto' : 'Refuerzo: ligero')
+  }
+
   const handleRespondPermission = async (decision: PermissionDecision) => {
     if (!pendingPermission || resolvingPerm) return
     setResolvingPerm(true)
@@ -1234,7 +1242,14 @@ export const AgentPage: React.FC<AgentPageProps> = ({
             )}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 }}>
-              {activeSession ? <ChatContextBar sessionId={activeSession.id} onCreateProject={onCreateProject} /> : null}
+              {activeSession ? (
+                <ChatContextBar
+                  sessionId={activeSession.id}
+                  onCreateProject={onCreateProject}
+                  strictMode={!!config?.strict_mode}
+                  onStrictMode={config ? handleStrictModeChange : undefined}
+                />
+              ) : null}
               {config?.strict_mode ? <StrictPhaseBar state={strictState} /> : null}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, color: 'var(--text-muted)' }}>
                 <span className="mono">{currentStepLabel || `Workspace: ${activeSession?.workspace || config?.workspace_dir || '.'}`}</span>

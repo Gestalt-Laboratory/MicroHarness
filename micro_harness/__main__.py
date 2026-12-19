@@ -252,7 +252,9 @@ def build_standalone_app(
                 return FileResponse(candidate)
             index_file = dist_root / "index.html"
             if index_file.exists():
-                return FileResponse(index_file)
+                # Always revalidated: a cached index.html keeps loading the previous build's bundle after an update
+                # (the bundles under /assets carry a content hash, so those can stay cached).
+                return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
             raise HTTPException(status_code=404, detail="Frontend no compilado")
 
     return app
