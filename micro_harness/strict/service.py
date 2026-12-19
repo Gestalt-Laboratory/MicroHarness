@@ -1315,8 +1315,23 @@ class StrictHarness:
                     f"El plan supera el alcance autorizado por el usuario: {', '.join(outside)}. Permitido: "
                     f"{', '.join(self.cfg.allowed_scope_files)}",
                 )
-        if st.phase in ("verify", "register", "done"):
-            return reject("plan:phase", "No se puede reemplazar el plan durante la verificación o el cierre.")
+        if st.read_only:
+            # eval6: a plan «approved» in a query turn, then every edit denied as read-only.
+            return reject(
+                "plan:read-only",
+                "Este turno es de consulta: no se planifica ni se cambia nada. "
+                + (
+                    "Si la persona te pide el cambio o acepta el que le propusiste, llama antes a `start_change`."
+                    if sess.change_offer
+                    else "Responde sin cambiar nada."
+                ),
+            )
+        if st.phase in ("verify", "register"):
+            return reject(
+                "plan:phase",
+                "No se puede reemplazar el plan durante la verificación o el cierre: termina el ciclo (verifica y "
+                "cierra) y, si después hay que cambiar algo más, presenta entonces el plan nuevo.",
+            )
         if sess.product_protected:
             protected = [p for p in scope_files if is_in_scope(p, sess.product_protected, sess.workspace)]
             if protected:

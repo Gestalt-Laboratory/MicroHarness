@@ -37,7 +37,7 @@ The defaults change nothing, so a harness without extensions behaves exactly as 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from micro_harness.sessions import AgentSession
 
@@ -65,6 +65,15 @@ class HarnessExtension:
         """Facts the summary of this conversation must keep, as the product holds them when it is compacted: what the
         conversation doesn't say, or says as it was before ("" for none)."""
         return ""
+
+    def compact_before_turn(
+        self, session: AgentSession, workspace: Path
+    ) -> Optional[Callable[[list[dict[str, Any]]], Any]]:
+        """Whether to compact this conversation before the turn about to start adds its message: None for no, or the
+        `before` callback `compact_session` takes (a plain function or a coroutine function, e.g. to keep a copy of
+        the whole conversation). A long change can fill the model's context in the middle of a delivery; the product
+        knows when its conversations get too long."""
+        return None
 
     def strict_mode(self, session: AgentSession, workspace: Path) -> Optional[bool]:
         """Whether the strict mode governs this turn; None leaves it to the agent's settings."""

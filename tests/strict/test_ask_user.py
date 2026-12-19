@@ -795,3 +795,31 @@ async def test_without_the_setting_the_agent_cannot_ask_and_the_gate_insists(tmp
     steers = [e["message"] for e in events if e["type"] == "info"]
     assert len(steers) == 5 and all("pregúntaselo al usuario" in s for s in steers)
     assert all("awaiting_user" not in e for e in events if e["type"] == "strict_state")
+
+
+@pytest.mark.anyio
+async def test_a_query_turn_refuses_a_plan_and_a_closed_cycle_takes_a_new_one(tmp_path: Path) -> None:
+    # eval6: a plan «approved» in a query turn, then every edit denied; and, after the cycle closed and the product
+    # rejected the delivery, 23 plans refused one after another until the budget ran out.
+    ws = workspace(tmp_path)
+    h = harness(tmp_path)
+    plan = {"summary": "devolver 2", "scope_files": ["src/core.py"], "citations": []}
+    await h.begin_turn(SID, str(ws), "¿Qué hace run?", None, turn_mode="auto")
+    assert h.state_for(SID).read_only
+    ok, out = await call(h, "submit_plan", plan, "p0", ws)
+    assert not ok and "Este turno es de consulta" in out and "`start_change`" in out
+    assert h.state_for(SID).phase != "execute"
+
+    await h.begin_turn(SID, str(ws), CHANGE, None, turn_mode="cambio")
+    assert (await call(h, "submit_plan", plan, "p1", ws))[0]
+    assert (await call(h, "write", {"path": "src/core.py", "content": "def run():\n    return 2\n"}, "w1", ws))[0]
+    assert (await call(h, "run_verification", {}, "v1", ws))[0]
+    ok, out = await call(h, "submit_plan", plan, "p2", ws)
+    assert not ok and "termina el ciclo" in out
+    assert (await call(h, "complete_registration", {"note_ids": []}, "r1", ws))[0]
+    assert h.state_for(SID).phase == "done"
+    # Closed: a new plan starts the change over, with a wider scope if it needs it.
+    wider = {**plan, "scope_files": ["src/core.py", "src/otro.py"]}
+    assert (await call(h, "submit_plan", wider, "p3", ws))[0]
+    st = h.state_for(SID)
+    assert st.phase == "execute" and not st.verified_passed and st.scope_files == ["src/core.py", "src/otro.py"]

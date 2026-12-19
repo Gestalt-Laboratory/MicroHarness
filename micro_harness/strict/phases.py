@@ -144,6 +144,10 @@ def approve_plan(state: PhaseState, summary: str, scope_files: list[str], citati
     state.scope_files = [normalize_scope_path(f) for f in scope_files]
     state.citations = normalized
     state.phase = "execute"
+    # A new plan after a closed cycle (DONE) starts the change over: what was verified and closed was the old plan.
+    state.verified_passed = False
+    state.registered_notes = []
+    state.declined = None
     state.verified_passed = False
     return None
 

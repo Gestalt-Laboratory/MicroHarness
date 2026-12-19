@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from micro_harness import AgentHarness, EndpointInfo
 from micro_harness import engine as engine_module
 from micro_harness.engine import (
+    COMPACTING_BEFORE_TURN,
     COMPACT_WAIT_S,
     COMPACTION_FACTS_HEADER,
     COMPACTION_IN_PROGRESS,
@@ -665,3 +666,61 @@ def test_the_route_answers_409_while_the_conversation_is_busy(tmp_path: Path, mo
     r = c.post(f"/api/agent/sessions/{sess.id}/compact")
     assert r.status_code == 200 and compacted(h, sess.id) and not h.is_running(sess.id)
     assert c.post("/api/agent/sessions/no-existe/compact").status_code == 404
+
+
+class _Long(HarnessExtension):
+    """Asks to compact before the turn, keeping the conversation it is given; or fails while saving it."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.kept: list[list[dict[str, Any]]] = []
+        self.fail = fail
+
+    def compact_before_turn(self, session: AgentSession, workspace: Path):
+        def keep(messages: list[dict[str, Any]]) -> None:
+            if self.fail:
+                raise OSError("disco lleno")
+            self.kept.append(messages)
+
+        return keep
+
+
+@pytest.mark.anyio
+async def test_an_extension_compacts_before_the_turn_adds_its_message(tmp_path: Path, monkeypatch) -> None:
+    # eval6: a long construction filled the context (131499/128000) and every message was cut without progress.
+    ext = _Long()
+    h, ws = make(tmp_path, extensions=(ext,))
+    sess = with_history(h, ws)
+    turns: list[dict[str, Any]] = []
+    monkeypatch.setattr(httpx, "AsyncClient", turn_and_compaction_client(turns=turns))
+    events = await drain(h.run_turn(sess.id, "¿Sigues?", MODEL))
+    assert events[0] == {"type": "compaction_wait", "message": COMPACTING_BEFORE_TURN} and events[-1]["type"] == "done"
+    assert [m["content"] for m in ext.kept[0]] == [text for _, text in HISTORY]
+    sent = [m.get("content") for m in turns[0]["json"]["messages"] if m.get("role") != "system"]
+    assert sent == [f"## Resumen de sesión compactada\n\n{SUMMARY}", "¿Sigues?"]
+    assert not h.is_running(sess.id)
+
+
+@pytest.mark.anyio
+async def test_a_failed_compaction_before_the_turn_leaves_the_conversation_and_the_turn_goes_on(
+    tmp_path: Path, monkeypatch
+) -> None:
+    h, ws = make(tmp_path, extensions=(_Long(fail=True),))
+    sess = with_history(h, ws)
+    turns: list[dict[str, Any]] = []
+    monkeypatch.setattr(httpx, "AsyncClient", turn_and_compaction_client(turns=turns))
+    events = await drain(h.run_turn(sess.id, "¿Sigues?", MODEL))
+    assert events[-1]["type"] == "done"
+    sent = [m.get("content") for m in turns[0]["json"]["messages"] if m.get("role") != "system"]
+    assert sent == [text for _, text in HISTORY] + ["¿Sigues?"]
+    assert not h.is_running(sess.id)
+
+
+@pytest.mark.anyio
+async def test_without_an_extension_that_asks_nothing_is_compacted_before_the_turn(tmp_path: Path, monkeypatch) -> None:
+    h, ws = make(tmp_path)
+    sess = with_history(h, ws)
+    turns: list[dict[str, Any]] = []
+    monkeypatch.setattr(httpx, "AsyncClient", turn_and_compaction_client(turns=turns))
+    events = await drain(h.run_turn(sess.id, "¿Sigues?", MODEL))
+    assert all(e.get("message") != COMPACTING_BEFORE_TURN for e in events)
+    assert len(turns) == 1

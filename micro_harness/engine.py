@@ -7,6 +7,7 @@ import copy
 import hashlib
 import inspect
 import json
+import logging
 import mimetypes
 import threading
 import time
@@ -60,6 +61,8 @@ from micro_harness.strict.verification import CheckCommandHook, VerificationChec
 from micro_harness.tools import CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
 
 
+log = logging.getLogger(__name__)
+
 # A second turn of a conversation while one is running is refused (one turn at a time per session).
 TURN_IN_PROGRESS = "Ya hay un turno en marcha en esta conversación"
 # A turn of a conversation that is being compacted waits for the compaction to end, at most this long (seconds), and
@@ -69,6 +72,7 @@ COMPACTION_IN_PROGRESS = (
     "Se está resumiendo esta conversación (compactándola): espera a que termine y vuelve a enviar tu mensaje."
 )
 # What the turn says while it waits for the compaction (event `compaction_wait`).
+COMPACTING_BEFORE_TURN = "Guardo un resumen de la conversación, que ya es muy larga, y sigo con tu mensaje."
 COMPACTION_WAIT = "Se está guardando un resumen de la conversación: tu mensaje empieza en cuanto termine."
 # What precedes, after the conversation the summary's model reads, the facts the extensions give when it is compacted
 # (`HarnessExtension.compaction_facts`).
@@ -1672,6 +1676,12 @@ class AgentHarness:
         if not claimed:
             yield {"type": "error", "error": refusal}
             return
+        try:
+            async for ev in self._compact_before_turn(session_id, endpoint_info):
+                yield ev
+        except BaseException:
+            self._release_turn(session_id)
+            raise
         turn = self._run_turn(session_id, user_message, endpoint_info, workspace_override, images, permission_callback)
         try:
             async for ev in turn:
@@ -2414,6 +2424,33 @@ class AgentHarness:
         finally:
             self._abort_events.pop(session_id, None)
             self._release_turn(session_id)
+
+    async def _compact_before_turn(self, session_id: str, endpoint_info: EndpointInfo) -> AsyncIterator[dict[str, Any]]:
+        """Compact the held session before the turn adds its message, when an extension asks
+        (`HarnessExtension.compact_before_turn`; the first that does gives the `before`). It says so to the person
+        with the event a waiting turn sends (`compaction_wait`, with `COMPACTING_BEFORE_TURN`); a failure only goes to
+        the log and the turn goes on with the whole conversation."""
+        session = self.sessions.get_session(session_id)
+        if session is None or not session.messages:
+            return
+        workspace = Path((session.workspace or self.get_config().workspace_dir or self.default_workspace).strip())
+        before = None
+        for ext in self.extensions:
+            before = ext.compact_before_turn(session, workspace.expanduser())
+            if before is not None:
+                break
+        if before is None:
+            return
+        yield {"type": "compaction_wait", "message": COMPACTING_BEFORE_TURN}
+        abort_ev = asyncio.Event()
+        self._abort_events[session_id] = abort_ev
+        try:
+            await self._compact_held_session(session_id, endpoint_info, before, abort_ev)
+        except Exception as exc:  # noqa: BLE001 - the turn goes on with the whole conversation
+            log.warning("No se pudo resumir la conversación %s antes del turno: %s", session_id, exc)
+        finally:
+            if self._abort_events.get(session_id) is abort_ev:
+                self._abort_events.pop(session_id, None)
 
     @staticmethod
     async def _unless_aborted(work: Awaitable[Any], abort_ev: asyncio.Event) -> Any:
