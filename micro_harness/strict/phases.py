@@ -420,6 +420,35 @@ def implicit_question(answer: str, limit: int = 1000) -> Optional[str]:
     return None
 
 
+# A last sentence that asks for the reply without a «?» («Cuéntame qué columnas usas.», «Dime cuál prefieres.»).
+_REQUEST_START = re.compile(
+    r"^(?:y |ahora |entonces |por favor,? )?(?:dime(?:lo)?|cuentame|indicame|confirmame(?:lo)?|contestame|respondeme"
+    r"|aclarame(?:lo)?|explicame|avisame)\b"
+)
+
+
+def requested_reply(answer: str, limit: int = 1000) -> Optional[str]:
+    """After ``ask_user``: the last sentence of *answer*'s last paragraph when it asks for the person's reply without
+    a ``?`` («Cuéntame qué columnas usas…»), else None. Like ``implicit_question`` it is taken from the answer, so the
+    host never adds it again. Only for a turn that already asked with ``ask_user``: alone it is no question."""
+    masked = _NOT_PROSE.sub(lambda m: re.sub(r"[^\n]", "x", m.group(0)), answer)
+    last_paragraph = _last_paragraph(masked)
+    if last_paragraph is None:
+        return None
+    para_start, para_end = last_paragraph
+    para = masked[para_start:para_end]
+    sentences = _sentences(para)
+    if not sentences:
+        return None
+    start, end, _ = sentences[-1]
+    raw = answer[para_start + start : para_start + end]
+    cleaned = " ".join(re.sub(r"[*`]+", "", _LEADING_MARKS.sub("", raw.strip())).split())
+    if not _REQUEST_START.search(_folded(cleaned)):
+        return None
+    question = _bounded_question(cleaned, limit)
+    return question if question and question_in_answer(question, answer) else None
+
+
 def ask_user_reminder(question: str) -> str:
     """The stop gate's notice, once, when the answer that would end the turn after ``ask_user`` leaves the question
     out (empty, or about something else): the person only reads the answer."""

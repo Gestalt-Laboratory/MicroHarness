@@ -541,6 +541,22 @@ async def test_a_question_put_in_other_words_counts_and_is_what_waits(tmp_path: 
 
 
 @pytest.mark.anyio
+async def test_after_ask_user_a_request_without_a_question_mark_counts(tmp_path: Path) -> None:
+    # eval5: the answer ended «Cuéntame…» without a «?»; the reminder made the person read the question twice.
+    ws = workspace(tmp_path)
+    h = harness(tmp_path, allow_ask_user=True)
+    await h.begin_turn(SID, str(ws), CHANGE, None, turn_mode="cambio")
+    assert (await call(h, "ask_user", {"question": "¿Qué columna marca el mínimo?"}, "a"))[0]
+    answer = "Tengo una duda antes de seguir.\n\nCuéntame qué columna usas para el mínimo de cada artículo."
+    assert h.on_stop(SID, answer=answer) is None and h.unasked_question(SID, answer) is None
+    assert h.state_for(SID).awaiting_user == "Cuéntame qué columna usas para el mínimo de cada artículo."
+    # Alone, without ask_user, it is no question: a change turn that ends so is still steered.
+    h = harness(tmp_path / "solo", allow_ask_user=True)
+    await h.begin_turn(SID, str(ws), CHANGE, None, turn_mode="cambio")
+    assert h.on_stop(SID, answer=answer) is not None and h.state_for(SID).awaiting_user is None
+
+
+@pytest.mark.anyio
 async def test_the_answer_is_a_change_in_the_configured_auto(tmp_path: Path) -> None:
     """The configured «auto» can't turn a query into a change (no `start_change`): the turn after `ask_user` brings
     the answer the change waits for, so it is a change whatever its words, unless marked `/consulta`."""
