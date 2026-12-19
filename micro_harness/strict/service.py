@@ -24,7 +24,8 @@ Port of the dsh adapters of Context Kernel's strict harness (``phase-machine``, 
   gate: refused once the agent asked the person (``ask_user``), and one that writes (``tool_writes``) counts as a
   write.
 - ``before_step`` (budget) and ``on_stop`` (the stop gate that keeps an unfinished change open, unless the agent
-  asked the person with ``ask_user``: then it checks, once, that the answer puts the question) and
+  asked the person with ``ask_user``: then it checks, once, that the answer puts the question; with ``allow_ask_user``
+  an answer that ends asking the person, in a change that could still ask, counts as ``ask_user``) and
   ``unasked_question`` (the question to add to the turn's last answer if it still leaves it out).
 """
 from __future__ import annotations
@@ -60,6 +61,7 @@ from micro_harness.strict.phases import (
     AWAITING_PHASE_TOOLS,
     AWAITING_RULE,
     FINAL_ANSWER_RULE,
+    IMPLICIT_ASK_PHASES,
     MUTATING_TOOLS,
     REOPENED_AFTER_CLOSE,
     STOPPED_DENIAL,
@@ -73,6 +75,7 @@ from micro_harness.strict.phases import (
     ask_user_reminder,
     complete_registration,
     decline_change,
+    implicit_question,
     invalidate_verification,
     lock_confidential,
     mark_context_loaded,
@@ -776,13 +779,19 @@ class StrictHarness:
         ``answer``: the text the model would end the turn with. Once the agent asked the person (``ask_user``) the
         turn may end, but if that answer leaves the question out (empty, or about something else) the gate says once
         to write it (``ask_user_reminder``): the person only reads the answer. If it still leaves it out,
-        ``unasked_question`` gives the question for the host to add."""
+        ``unasked_question`` gives the question for the host to add.
+
+        With ``allow_ask_user``, an answer that ends asking the person something, in a change turn that could still
+        call ``ask_user``, asked it (``_implicit_ask``): the turn may end and waits for the answer, as with
+        ``ask_user``."""
         sess = self._sessions.get(session_id)
         if sess is not None and sess.state.awaiting_user is not None:
             if answer is None or sess.question_reminded or question_in_answer(sess.state.awaiting_user, answer):
                 return None
             sess.question_reminded = True
             return ask_user_reminder(sess.state.awaiting_user)
+        if sess is not None and answer is not None and self._implicit_ask(sess, answer):
+            return None
         if not self.cfg.require_registration_before_stop:
             return None
         if sess is None or sess.state.read_only:
@@ -797,6 +806,27 @@ class StrictHarness:
         if text:
             sess.stop_steers += 1
         return text
+
+    def _implicit_ask(self, sess: _Session, answer: str) -> bool:
+        """Whether *answer* asked the person something the way ``ask_user`` does, and record it if so.
+
+        Weak models ask in their answer («¿Qué prefieres?») instead of calling ``ask_user``, and the stop gate kept the
+        turn open, so they went on and answered themselves. A turn that could call ``ask_user`` now
+        (``_ask_available``: ``allow_ask_user``, a change that hasn't asked, written, stopped or closed) in UNDERSTAND,
+        PLAN or EXECUTE (``IMPLICIT_ASK_PHASES``) and whose answer ends asking (``implicit_question``) asked it: the
+        question waits for the next turn (``awaiting_user``) and the audit records it as an ``ask_user`` with
+        ``implicit: true``. The question is taken from the answer, so the host never adds it again."""
+        if not self._ask_available(sess) or sess.state.phase not in IMPLICIT_ASK_PHASES:
+            return False
+        question = implicit_question(answer, audit_mod.MAX_REASON_CHARS)
+        if question is None:
+            return False
+        ask_user(sess.state, question)
+        sess.call_seq += 1
+        call_id = f"ask-user-implicit-{sess.call_seq}"
+        sess.audit_extra[call_id] = {"ask_user": {"question": question, "implicit": True}}
+        self._audit(sess, "ask_user", call_id, True, "")
+        return True
 
     def unasked_question(self, session_id: str, answer: str) -> Optional[str]:
         """The question the agent asked the person with ``ask_user``, when the answer ending the turn still leaves it

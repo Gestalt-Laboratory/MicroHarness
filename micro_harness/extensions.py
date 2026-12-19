@@ -28,6 +28,10 @@ In a strict turn the engine also asks them:
   only have been written by code run in the workspace (a check), and it would start the turn past the plan, skip the
   turn's classification and put its briefing in the model's context.
 
+When a conversation is compacted (``AgentHarness.compact_session``) the engine asks them ``compaction_facts``: what
+the summary must keep as the product holds it then (e.g. the versions the person accepted in the product's own panel,
+which the conversation doesn't say). The summary's model reads them after the conversation, as the current facts.
+
 The defaults change nothing, so a harness without extensions behaves exactly as before.
 """
 from __future__ import annotations
@@ -55,6 +59,11 @@ class HarnessExtension:
 
     def system_prompt(self, session: AgentSession, workspace: Path) -> str:
         """Text appended to the system prompt for this turn ("" for none)."""
+        return ""
+
+    def compaction_facts(self, session: AgentSession, workspace: Path) -> str:
+        """Facts the summary of this conversation must keep, as the product holds them when it is compacted: what the
+        conversation doesn't say, or says as it was before ("" for none)."""
         return ""
 
     def strict_mode(self, session: AgentSession, workspace: Path) -> Optional[bool]:

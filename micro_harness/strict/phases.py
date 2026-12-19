@@ -282,6 +282,144 @@ def question_in_answer(question: str, answer: str) -> bool:
     return not wanted or f" {wanted} " in f" {_plain_words(answer)} "
 
 
+# The phases in which a change turn that ends asking the person something in its answer, instead of calling `ask_user`,
+# asked it (`implicit_question`): before verifying, where nothing has been checked or closed yet.
+IMPLICIT_ASK_PHASES: frozenset[str] = frozenset({"understand", "plan", "execute"})
+# What is no question to the person whatever `?` it holds: fenced or inline code, and URLs (their last character is
+# no punctuation, so a question ending right after one keeps its `?`).
+_NOT_PROSE = re.compile(
+    r"```[\s\S]*?(?:```|\Z)|~~~[\s\S]*?(?:~~~|\Z)|`[^`\n]*`"
+    r"|\b[a-zA-Z][a-zA-Z0-9+.-]{0,31}://[^\s)>\]»]*[^\s)>\]».,;:!?¿]"
+)
+# What ends a sentence (followed by what may close it and a space, the end of the paragraph or a line break).
+_SENTENCE_END = ".!?…"
+# What may close a sentence after its last mark: quotes, brackets, Markdown emphasis.
+_QUESTION_CLOSERS = "»”’\"')]*_"
+# List, quote and heading marks at the start of a line.
+_LEADING_MARKS = re.compile(r"^(?:[-*+>#]+\s+)+")
+# What, written after a question, still waits for the person's answer («Si no, dime.», «Dímelo y sigo.»): the words
+# that ask her to answer or choose, accents and case folded. Forms that are also a third person («confirma», «elige»,
+# «responde»: «la prueba confirma que…») are left out: a sentence that only tells something isn't waiting for her.
+_REPLY_CUE = re.compile(
+    r"\b(?:dime(?:lo)?|cuentame|avisame|indicame|confirmame(?:lo)?|contestame|respondeme|aclarame(?:lo)?|escribeme"
+    r"|me (?:dices|diras|confirmas|avisas|indicas|cuentas|contestas|respondes|aclaras)"
+    r"|(?:lo )?que (?:prefieras|elijas|decidas|digas|quieras)|como (?:prefieras|quieras|digas)"
+    r"|cuando (?:puedas|quieras)|si (?:lo )?(?:prefieres|quieres|ves bien)|si te (?:parece|va bien|encaja)"
+    r"|si estas de acuerdo|visto bueno|espero tu|a la espera|tu (?:respuesta|decision|eleccion|confirmacion)"
+    r"|let me know|tell me|please confirm|your call|if you (?:prefer|want|agree|like)|otherwise)\b"
+    r"|\b(?:si no|if not),"
+)
+
+
+def _folded(text: str) -> str:
+    """*text* without accents, casefolded (``_REPLY_CUE`` reads it so)."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
+
+
+def _sentences(para: str) -> list[tuple[int, int, bool]]:
+    """*para*'s sentences with words, as ``(start, end, asks)``: each ends at a line break, or at ``.``, ``!``, ``?``
+    or ``…`` followed (after what closes it: quotes, Markdown emphasis) by a space or the paragraph's end. *asks*:
+    its end is a ``?``. What is inside parentheses is an aside, not where a sentence ends nor a question to the
+    person («(…, ¿recuerdas el Excel de marzo?)»)."""
+    found: list[tuple[int, int, bool]] = []
+
+    def add(start: int, end: int, asks: bool) -> None:
+        if re.search(r"\w", para[start:end]):
+            found.append((start, end, asks))
+
+    start = depth = i = 0
+    while i < len(para):
+        ch = para[i]
+        if ch == "\n":
+            add(start, i, False)
+            start, depth, i = i + 1, 0, i + 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch in _SENTENCE_END and depth == 0:
+            end = i + 1
+            while end < len(para) and para[end] in _QUESTION_CLOSERS:
+                end += 1
+            if end == len(para) or para[end].isspace():
+                marks = i
+                while marks > start and para[marks - 1] in "?!":
+                    marks -= 1
+                add(start, end, "?" in para[marks : i + 1])
+                start = i = end
+                continue
+        i += 1
+    add(start, len(para), False)
+    return found
+
+
+def _last_paragraph(text: str) -> Optional[tuple[int, int]]:
+    """Where *text*'s last paragraph (a run of lines with something written) starts and ends, or None."""
+    span: Optional[tuple[int, int]] = None
+    start: Optional[int] = None
+    offset = 0
+    for line in text.split("\n"):
+        if line.strip():
+            start = offset if start is None else start
+            span = (start, offset + len(line))
+        else:
+            start = None
+        offset += len(line) + 1
+    return span
+
+
+def _bounded_question(text: str, limit: int) -> str:
+    """*text*'s last words that fit in *limit* characters (whole words, so its end, with the `?`, stays)."""
+    if len(text) <= limit:
+        return text
+    kept: list[str] = []
+    size = -1
+    for word in reversed(text.split(" ")):
+        if kept and size + 1 + len(word) > limit:
+            break
+        kept.append(word)
+        size += 1 + len(word)
+    return " ".join(reversed(kept))[-limit:]
+
+
+def implicit_question(answer: str, limit: int = 1000) -> Optional[str]:
+    """The question *answer* ends asking the person, or None. Its last paragraph, outside code, URLs and parentheses,
+    ends in a question (a sentence whose end is ``?``, with what closes it: quotes, Markdown emphasis), or has one
+    followed only by sentences that wait for her answer (``_REPLY_CUE``: «¿Te parece bien? Si no, dime.»). A question
+    answered or followed by what the agent goes on to do is rhetorical, not one to the person: «¿El motivo? Las
+    devoluciones no se restan. Lo corrijo ahora…».
+
+    The question is that sentence with the questions right before it in the paragraph («¿Qué columnas? ¿Qué
+    formato?»), on one line, without Markdown emphasis or list marks, and at most *limit* characters (its last words).
+    It is always in *answer* as ``question_in_answer`` reads it, so the host never adds it to the answer again."""
+    masked = _NOT_PROSE.sub(lambda m: re.sub(r"[^\n]", "x", m.group(0)), answer)
+    last_paragraph = _last_paragraph(masked)
+    if last_paragraph is None:
+        return None
+    para_start, para_end = last_paragraph
+    para = masked[para_start:para_end]
+    sentences = _sentences(para)
+    asking = [k for k, (_, _, asks) in enumerate(sentences) if asks]
+    if not asking:
+        return None
+    last = asking[-1]
+    if not all(_REPLY_CUE.search(_folded(para[s:e])) for s, e, _ in sentences[last + 1 :]):
+        return None
+    first = last
+    while first > 0 and sentences[first - 1][2]:
+        first -= 1
+    raw = answer[para_start + sentences[first][0] : para_start + sentences[last][1]]
+    lines = [_LEADING_MARKS.sub("", line.strip()) for line in raw.splitlines()]
+    cleaned = " ".join(re.sub(r"[*`]+", "", " ".join(lines)).split())
+    for candidate in (cleaned, " ".join(raw.split())):
+        question = _bounded_question(candidate, limit)
+        if question and question_in_answer(question, answer):
+            return question
+    return None
+
+
 def ask_user_reminder(question: str) -> str:
     """The stop gate's notice, once, when the answer that would end the turn after ``ask_user`` leaves the question
     out (empty, or about something else): the person only reads the answer."""

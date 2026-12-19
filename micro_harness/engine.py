@@ -62,9 +62,20 @@ from micro_harness.tools import CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS, describe_too
 
 # A second turn of a conversation while one is running is refused (one turn at a time per session).
 TURN_IN_PROGRESS = "Ya hay un turno en marcha en esta conversación"
-# A turn of a conversation that is being compacted is refused too, with its own reason (its history untouched).
+# A turn of a conversation that is being compacted waits for the compaction to end, at most this long (seconds), and
+# then starts with the compacted conversation; past it, it is refused with its own reason (its history untouched).
+COMPACT_WAIT_S = 300.0
 COMPACTION_IN_PROGRESS = (
     "Se está resumiendo esta conversación (compactándola): espera a que termine y vuelve a enviar tu mensaje."
+)
+# What the turn says while it waits for the compaction (event `compaction_wait`).
+COMPACTION_WAIT = "Se está guardando un resumen de la conversación: tu mensaje empieza en cuanto termine."
+# What precedes, after the conversation the summary's model reads, the facts the extensions give when it is compacted
+# (`HarnessExtension.compaction_facts`).
+COMPACTION_FACTS_HEADER = (
+    "[HECHOS ACTUALES]\n"
+    "Lo que la aplicación sabe ahora, después de esta conversación. Consérvalo tal como está; si la conversación dice "
+    "otra cosa, vale esto:"
 )
 # What a compaction stopped by the person raises (`CompactionStopped`): the conversation stays as it was.
 COMPACTION_STOPPED = "Compactación detenida por el usuario: la conversación sigue como estaba."
@@ -111,6 +122,30 @@ class SessionBusy(RuntimeError):
 
 class CompactionStopped(RuntimeError):
     """The person stopped a compaction (`AgentHarness.abort`) before the summary replaced anything: nothing changed."""
+
+
+@dataclass(eq=False)
+class _CompactionWaiter:
+    """A turn waiting for its conversation's compaction to end (`AgentHarness.run_turn`); one per conversation.
+
+    Its flags change under `AgentHarness._running_lock`. When the compaction ends, its hold on the conversation passes
+    to the waiting turn (`handed`) instead of being released, so nothing else takes it in between; `stopped` is the
+    person's «stop» (`AgentHarness.abort`) during the wait; `settled` once the turn knows whether it runs."""
+
+    loop: asyncio.AbstractEventLoop
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+    handed: bool = False
+    stopped: bool = False
+    settled: bool = False
+    claimed: bool = False
+
+    def notify(self) -> bool:
+        """Wake the waiting turn (from any thread); False if its event loop is gone."""
+        try:
+            self.loop.call_soon_threadsafe(self.wake.set)
+        except RuntimeError:
+            return False
+        return True
 
 
 class LLMHTTPError(RuntimeError):
@@ -258,9 +293,11 @@ class AgentHarness:
         set_remote_routers(self._config.omnillm_remote_routers)
         self._abort_events: dict[str, asyncio.Event] = {}
         # Sessions with a turn running (one at a time per session): claimed when a turn starts, always released.
-        # A compaction claims its session the same way, and is also in `_compacting` meanwhile.
+        # A compaction claims its session the same way, and is also in `_compacting` meanwhile; a turn that arrives
+        # then waits for it (`_waiters`, one per session) and gets the session when the compaction ends.
         self._running: set[str] = set()
         self._compacting: set[str] = set()
+        self._waiters: dict[str, _CompactionWaiter] = {}
         self._running_lock = threading.Lock()
         self._pending_approvals: dict[str, asyncio.Future[str]] = {}
         self._pending_approval_meta: dict[str, dict[str, Any]] = {}
@@ -383,14 +420,55 @@ class AgentHarness:
             return True
 
     def _release_turn(self, session_id: str) -> None:
+        """Release *session_id*'s hold; a compaction's passes to the turn waiting for it, if any (`_CompactionWaiter`)."""
         with self._running_lock:
-            self._running.discard(session_id)
+            compaction = session_id in self._compacting
             self._compacting.discard(session_id)
+            waiter = self._waiters.get(session_id) if compaction else None
+            if waiter is not None and not (waiter.handed or waiter.stopped or waiter.settled):
+                waiter.handed = True
+                if waiter.notify():
+                    return  # still held: it is the waiting turn's now
+                waiter.handed = False
+            self._running.discard(session_id)
 
-    def _busy_reason(self, session_id: str) -> str:
-        """Why a turn of *session_id* can't start now: another turn, or a compaction."""
+    def _claim_or_wait(self, session_id: str) -> tuple[bool, Optional[_CompactionWaiter], str]:
+        """Claim *session_id* for a turn: (claimed, waiter, refusal).
+
+        Free: claimed. Held by a compaction with no turn waiting yet: a waiter, which `_wait_for_compaction` awaits.
+        Otherwise (another turn runs or already waits): the refusal (`TURN_IN_PROGRESS`)."""
         with self._running_lock:
-            return COMPACTION_IN_PROGRESS if session_id in self._compacting else TURN_IN_PROGRESS
+            if session_id not in self._running:
+                self._running.add(session_id)
+                return True, None, ""
+            queued = self._waiters.get(session_id)
+            if session_id in self._compacting and (queued is None or queued.stopped or queued.settled):
+                waiter = _CompactionWaiter(asyncio.get_running_loop())
+                self._waiters[session_id] = waiter
+                return False, waiter, ""
+            return False, None, TURN_IN_PROGRESS
+
+    async def _wait_for_compaction(self, waiter: _CompactionWaiter) -> None:
+        """Until the compaction ends (or the person stops the wait), at most `COMPACT_WAIT_S`."""
+        try:
+            await asyncio.wait_for(waiter.wake.wait(), COMPACT_WAIT_S)
+        except asyncio.TimeoutError:
+            pass
+
+    def _settle_waiter(self, session_id: str, waiter: _CompactionWaiter, *, waited: bool) -> bool:
+        """Whether the turn that waited for the compaction now holds *session_id* (it waited to the end, the session
+        was handed to it and the person didn't stop it). The waiter leaves `_waiters`, and a session handed to a turn
+        that won't run is released. Only the first call decides; later ones repeat its answer."""
+        with self._running_lock:
+            if waiter.settled:
+                return waiter.claimed
+            waiter.settled = True
+            if self._waiters.get(session_id) is waiter:
+                del self._waiters[session_id]
+            waiter.claimed = waited and waiter.handed and not waiter.stopped
+            if waiter.handed and not waiter.claimed:
+                self._running.discard(session_id)
+            return waiter.claimed
 
     def _reject_turn(
         self, session: AgentSession, user_message: str, images: Optional[list[dict[str, str]]], error: str
@@ -411,6 +489,12 @@ class AgentHarness:
         """The strict mode's phase state of *session_id* this process holds (its last turn), if any."""
         return self._strict.state_for(session_id) if self._strict is not None else None
 
+    @staticmethod
+    def _awaiting_user(strict: Optional[StrictHarness], session_id: str) -> Optional[str]:
+        """The question *session_id*'s strict turn waits for the person to answer (`ask_user`), if any."""
+        state = strict.state_for(session_id) if strict is not None else None
+        return state.awaiting_user if state is not None else None
+
     def extension_tools(self, session: AgentSession, workspace: Path, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """*tools* as the extensions leave them for this turn: filtered, plus their own."""
         for ext in self.extensions:
@@ -420,6 +504,11 @@ class AgentHarness:
 
     def extension_prompt(self, session: AgentSession, workspace: Path) -> str:
         parts = [ext.system_prompt(session, workspace).strip() for ext in self.extensions]
+        return "\n\n".join(p for p in parts if p)
+
+    def extension_compaction_facts(self, session: AgentSession, workspace: Path) -> str:
+        """What the extensions say the summary of *session* must keep (`HarnessExtension.compaction_facts`)."""
+        parts = [ext.compaction_facts(session, workspace).strip() for ext in self.extensions]
         return "\n\n".join(p for p in parts if p)
 
     @staticmethod
@@ -1022,7 +1111,15 @@ class AgentHarness:
         return rendered, tools, warnings
 
     def abort(self, session_id: str) -> bool:
+        """Stop what runs in *session_id*: its turn or its compaction. A turn waiting for the compaction to end
+        (`run_turn`) is what the person stops then: it ends without starting, and the compaction goes on."""
         cancelled = self.permissions.cancel_session(session_id)
+        with self._running_lock:
+            waiter = self._waiters.get(session_id)
+            if waiter is not None and not (waiter.stopped or waiter.settled):
+                waiter.stopped = True
+                waiter.notify()
+                return True
         ev = self._abort_events.get(session_id)
         if ev is not None:
             ev.set()
@@ -1552,10 +1649,28 @@ class AgentHarness:
         """One turn of *session_id*: its events, ending in `done` (or an `error` if refused before the model).
 
         One turn at a time per session: while one runs (`is_running`) another only yields an `error` and leaves the
-        history untouched (`TURN_IN_PROGRESS`, or `COMPACTION_IN_PROGRESS` while the conversation is being compacted).
-        The claim is released however the turn ends (finished, failed, aborted, closed early)."""
-        if not self._claim_turn(session_id):
-            yield {"type": "error", "error": self._busy_reason(session_id)}
+        history untouched (`TURN_IN_PROGRESS`). The claim is released however the turn ends (finished, failed,
+        aborted, closed early).
+
+        A turn that arrives while the conversation is being compacted (`compact_session`) waits for it: it yields
+        `compaction_wait` (with `COMPACTION_WAIT`) and starts once the compaction ends, done or not, with the
+        conversation as the compaction left it. Only one turn waits: another one meanwhile is refused as above. The
+        wait lasts at most `COMPACT_WAIT_S`; past it the turn is refused with `COMPACTION_IN_PROGRESS`, and «stop»
+        (`abort`) during it refuses it with `STOPPED_BY_USER` (the compaction goes on), both with the history
+        untouched."""
+        claimed, waiter, refusal = self._claim_or_wait(session_id)
+        if waiter is not None:
+            try:
+                yield {"type": "compaction_wait", "message": COMPACTION_WAIT}
+                await self._wait_for_compaction(waiter)
+                claimed = self._settle_waiter(session_id, waiter, waited=True)
+            finally:
+                # Closed or cancelled while it waited: it won't run, and doesn't keep the conversation.
+                self._settle_waiter(session_id, waiter, waited=False)
+            if not claimed:
+                refusal = STOPPED_BY_USER if waiter.stopped else COMPACTION_IN_PROGRESS
+        if not claimed:
+            yield {"type": "error", "error": refusal}
             return
         turn = self._run_turn(session_id, user_message, endpoint_info, workspace_override, images, permission_callback)
         try:
@@ -1876,7 +1991,12 @@ class AgentHarness:
                         # The stop gate keeps an unfinished change open a bounded number of times (and, after
                         # `ask_user`, asks once for an answer that puts the question to the person).
                         answer = str(assistant_msg.get("content") or "")
+                        waiting_before = self._awaiting_user(strict, session_id)
                         steer = strict.on_stop(session_id, answer=answer) if strict is not None else None
+                        if strict is not None and waiting_before is None and self._awaiting_user(strict, session_id):
+                            # The answer asked the person something (`ask_user` without the tool): the UI learns that
+                            # the turn now waits for her answer.
+                            yield strict.state_event(session_id)
                         if steer:
                             session.messages.extend(injected([steer], from_ck=False))
                             save()
@@ -2268,13 +2388,18 @@ class AgentHarness:
         """Replace *session_id*'s history with a summary its model writes; the session as saved.
 
         The session is held for the whole compaction the way a turn holds it (`is_running` says True, and a turn that
-        tries to start meanwhile is refused with `COMPACTION_IN_PROGRESS`, its history untouched), and released
-        however the compaction ends: done, failed, stopped or cancelled. If a turn or another compaction holds it,
+        tries to start meanwhile waits for it, `run_turn`), and released however the compaction ends: done, failed,
+        stopped or cancelled — to the waiting turn, if there is one. If a turn or another compaction holds it,
         `SessionBusy` is raised and nothing changes. `abort` stops it as it stops a turn: the summary's request is
-        cancelled and `CompactionStopped` raised, nothing changed (once *before* runs it is too late to stop).
+        cancelled and `CompactionStopped` raised, nothing changed (once *before* runs it is too late to stop). While a
+        turn waits for it, though, `abort` stops that turn's wait and the compaction goes on.
 
         Only the messages are replaced, in the session as it is then: a title or model chosen meanwhile stays, and a
         conversation deleted meanwhile isn't brought back (`ValueError`, as for one that never existed).
+
+        The model reads the conversation and, after it, the facts the extensions give then
+        (`HarnessExtension.compaction_facts`, under `COMPACTION_FACTS_HEADER`): what the product knows that the
+        conversation doesn't say, e.g. a version the person accepted in its own panel right before this compaction.
 
         *before*, if given, is called (a plain function or a coroutine function) with a copy of the messages about to
         be replaced, once the summary is ready and just before they are, with the session still held: e.g. to keep the
@@ -2343,6 +2468,11 @@ class AgentHarness:
             if len(content) > 4000:
                 content = content[:4000] + "\n... [truncado]"
             transcript_lines.append(f"[{role}]\n{content}")
+        # Whole, after the conversation: they are the current facts, and a truncated fact would be a wrong one.
+        workspace = Path(session.workspace or cfg.workspace_dir or self.default_workspace).expanduser()
+        facts = self.extension_compaction_facts(session, workspace)
+        if facts:
+            transcript_lines.append(f"{COMPACTION_FACTS_HEADER}\n{facts}")
 
         summary = await self._unless_aborted(
             self.complete_text(ep, compact_prompt, "\n\n".join(transcript_lines)), abort_ev
