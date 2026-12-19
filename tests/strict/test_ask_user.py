@@ -523,6 +523,24 @@ async def test_after_asking_the_gate_wants_the_question_in_the_answer_once(tmp_p
 
 
 @pytest.mark.anyio
+async def test_a_question_put_in_other_words_counts_and_is_what_waits(tmp_path: Path) -> None:
+    # eval4: the model asked in its own words; the reminder and the host's addition made the person read it three
+    # times, the last with the English word the model left in the tool argument.
+    ws = workspace(tmp_path)
+    h = harness(tmp_path, allow_ask_user=True)
+    await h.begin_turn(SID, str(ws), CHANGE, None, turn_mode="cambio")
+    assert (await call(h, "ask_user", {"question": "¿Recorto los nombres largos adding puntos suspensivos?"}, "a"))[0]
+    answer = "Una duda antes de seguir.\n\n¿Quieres que corte los nombres muy largos con puntos suspensivos al final?"
+    assert h.on_stop(SID, answer=answer) is None
+    assert h.unasked_question(SID, answer) is None
+    assert h.state_for(SID).awaiting_user == "¿Quieres que corte los nombres muy largos con puntos suspensivos al final?"
+    # An answer that asks nothing is still reminded once.
+    await h.begin_turn(SID, str(ws), CHANGE, None, turn_mode="cambio")
+    assert (await call(h, "ask_user", {"question": "¿2 o 20?"}, "a2"))[0]
+    assert h.on_stop(SID, answer="Lo miro.") is not None
+
+
+@pytest.mark.anyio
 async def test_the_answer_is_a_change_in_the_configured_auto(tmp_path: Path) -> None:
     """The configured «auto» can't turn a query into a change (no `start_change`): the turn after `ask_user` brings
     the answer the change waits for, so it is a change whatever its words, unless marked `/consulta`."""

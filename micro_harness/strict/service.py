@@ -788,6 +788,12 @@ class StrictHarness:
         if sess is not None and sess.state.awaiting_user is not None:
             if answer is None or sess.question_reminded or question_in_answer(sess.state.awaiting_user, answer):
                 return None
+            asked = implicit_question(answer, audit_mod.MAX_REASON_CHARS)
+            if asked is not None:
+                # It put the question in its own words (eval4: the reminder made the person read it three times, the
+                # last one with the English word the model left in the tool argument): what waits is what she read.
+                sess.state.awaiting_user = asked
+                return None
             sess.question_reminded = True
             return ask_user_reminder(sess.state.awaiting_user)
         if sess is not None and answer is not None and self._implicit_ask(sess, answer):
@@ -834,7 +840,7 @@ class StrictHarness:
         waits for. None when the turn asked nothing or the answer already puts the question."""
         sess = self._sessions.get(session_id)
         question = sess.state.awaiting_user if sess is not None else None
-        if question is None or question_in_answer(question, answer):
+        if question is None or question_in_answer(question, answer) or implicit_question(answer) is not None:
             return None
         return question
 
