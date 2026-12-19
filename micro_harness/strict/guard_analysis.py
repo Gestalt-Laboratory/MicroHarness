@@ -327,6 +327,22 @@ PY_IMPORT_ALIASES: dict[str, str] = {
     "dotenv": "python-dotenv",
     "jwt": "pyjwt",
     "google": "protobuf",
+    "docx": "python-docx",
+    "fitz": "pymupdf",
+    "pymupdf": "pymupdf",
+    "multipart": "python-multipart",
+    "python_multipart": "python-multipart",
+    "pptx": "python-pptx",
+    "Crypto": "pycryptodome",
+    "OpenSSL": "pyopenssl",
+    "serial": "pyserial",
+    "usb": "pyusb",
+    "magic": "python-magic",
+    "slugify": "python-slugify",
+    "jose": "python-jose",
+    "ldap": "python-ldap",
+    "win32api": "pywin32",
+    "win32com": "pywin32",
 }
 
 

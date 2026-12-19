@@ -509,7 +509,8 @@ def create_agent_router(
         sess = harness.sessions.get_session(session_id)
         if sess is None:
             raise HTTPException(status_code=404, detail="Sesión no encontrada")
-        return sess.model_dump(mode="json")
+        # Whether a turn of it is running now (one at a time per session): a page reloaded mid-turn knows to wait.
+        return {**sess.model_dump(mode="json"), "running": harness.is_running(session_id)}
 
     @router.patch("/sessions/{session_id}")
     async def rename_session(session_id: str, body: RenameSessionBody) -> dict[str, Any]:

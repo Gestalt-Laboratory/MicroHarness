@@ -2,9 +2,9 @@
 
 A product (another harness with its own persona and workflow, e.g. an assistant for non-technical users) creates
 ``AgentHarness(..., extensions=[...])`` with objects derived from :class:`HarnessExtension`. Each turn the engine asks
-them, per session, which of its tools to offer, which tools of their own to add, what to append to the system prompt
-and whether the strict mode governs the turn; the engine runs their tools itself, without the permission prompt or
-the strict gate (they are the product's own, trusted code).
+them, per session, which of its tools to offer, which tools of their own to add, what to append to the system prompt,
+whether the strict mode governs the turn and which paths it protects; the engine runs their tools itself, without the
+permission prompt or the strict gate (they are the product's own, trusted code).
 
 The defaults change nothing, so a harness without extensions behaves exactly as before.
 """
@@ -38,6 +38,15 @@ class HarnessExtension:
     def strict_mode(self, session: AgentSession, workspace: Path) -> Optional[bool]:
         """Whether the strict mode governs this turn; None leaves it to the agent's settings."""
         return None
+
+    def strict_protected_paths(self, session: AgentSession, workspace: Path) -> list[str]:
+        """Workspace-relative paths the strict mode protects this turn, besides the profile and the requirements.
+
+        No file tool of the agent writes them (reading stays allowed: the agent may need to read what it must not
+        change) and no plan may put them in its scope; a change to them fails the verification. A folder ends in
+        ``/`` (an existing folder written without it is taken as one too).
+        """
+        return []
 
     async def execute_tool(
         self, session: AgentSession, name: str, args: dict[str, Any], workspace: Path

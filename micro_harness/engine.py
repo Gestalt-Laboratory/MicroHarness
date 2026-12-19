@@ -8,7 +8,6 @@ import json
 import mimetypes
 import threading
 import time
-import uuid
 import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -57,6 +56,15 @@ from micro_harness.skills import SKILL_TOOL_SCHEMA, SkillStore, execute_skill_to
 from micro_harness.strict.service import StrictConfig, StrictHarness, mcp_tool_prefix
 from micro_harness.strict.verification import VerificationCheck
 from micro_harness.tools import CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
+
+
+# A second turn of a conversation while one is running is refused (one turn at a time per session).
+TURN_IN_PROGRESS = "Ya hay un turno en marcha en esta conversación"
+# What a tool stopped by the person returns to the model (and what the turn says when it stops).
+STOPPED_BY_USER = "Ejecución detenida por el usuario."
+# How long an extension's tool stopped mid-run gets to clean up (stop the processes it started, remove its temporary
+# files) before the turn goes on without it.
+EXTENSION_STOP_GRACE_S = 30.0
 
 
 def _cached_prompt_tokens(usage: dict[str, Any]) -> int:
@@ -146,6 +154,9 @@ class AgentConfig(BaseModel):
     strict_turn_mode: Literal["auto", "consulta", "cambio"] = "auto"
     # Extra verification checks: [{"name", "command", "args", "cwd", "timeout_ms"}]; ck-standards.yml adds its own.
     strict_checks: list[dict[str, Any]] = Field(default_factory=list)
+    # The checks' environment: «inherit» the service's, or «minimal», only an allowlist (PATH, HOME, locale, temp
+    # folders, uv's caches…: `strict.verification.minimal_check_env`) so no key or token of the service reaches them.
+    strict_check_env: Literal["inherit", "minimal"] = "inherit"
     # Trusted maximum scope a plan may edit (empty: the plan decides).
     strict_allowed_scope: list[str] = Field(default_factory=list)
     # False runs the strict cycle without the Context Kernel engine: no initial context and plans without cited notes,
@@ -219,6 +230,9 @@ class AgentHarness:
         set_router_ports(self._config.omnillm_router_ports)
         set_remote_routers(self._config.omnillm_remote_routers)
         self._abort_events: dict[str, asyncio.Event] = {}
+        # Sessions with a turn running (one at a time per session): claimed when a turn starts, always released.
+        self._running: set[str] = set()
+        self._running_lock = threading.Lock()
         self._pending_approvals: dict[str, asyncio.Future[str]] = {}
         self._pending_approval_meta: dict[str, dict[str, Any]] = {}
         self._session_allowed_tools: dict[str, set[str]] = {}
@@ -243,6 +257,81 @@ class AgentHarness:
             if choice is not None:
                 return bool(choice)
         return bool(cfg.strict_mode)
+
+    def strict_protected_paths(self, session: AgentSession, workspace: Path) -> list[str]:
+        """The paths the extensions protect in this session's strict turn (`HarnessExtension.strict_protected_paths`)."""
+        paths: list[str] = []
+        for ext in self.extensions:
+            for raw in ext.strict_protected_paths(session, workspace) or []:
+                if isinstance(raw, str) and raw.strip() and raw not in paths:
+                    paths.append(raw)
+        return paths
+
+    async def _run_extension_tool(
+        self,
+        ext: HarnessExtension,
+        session: AgentSession,
+        name: str,
+        args: dict[str, Any],
+        workspace: Path,
+        abort_ev: asyncio.Event,
+    ) -> tuple[bool, str]:
+        """An extension's tool, stopped with the turn.
+
+        Its tools may run for minutes (a product testing what the agent built), so «stop» cancels the tool instead of
+        waiting for it: the cancellation runs its own cleanup (the processes it started, its temporary files), for at
+        most ``EXTENSION_STOP_GRACE_S``. An error is the model's to read; the turn goes on."""
+        task = asyncio.ensure_future(ext.execute_tool(session, name, args, workspace))
+        stop = asyncio.ensure_future(abort_ev.wait())
+        try:
+            await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=EXTENSION_STOP_GRACE_S)
+                if not task.done():
+                    # It ignored the cancellation: the turn doesn't wait for it, nor leaves its outcome unread.
+                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        if not task.done() or task.cancelled():
+            return False, STOPPED_BY_USER
+        exc = task.exception()
+        if exc is None:
+            return task.result()
+        if not isinstance(exc, Exception):
+            raise exc
+        return False, f"Error en {name}: {type(exc).__name__}: {exc}"
+
+    def is_running(self, session_id: str) -> bool:
+        """Whether a turn of *session_id* is running in this process."""
+        with self._running_lock:
+            return session_id in self._running
+
+    def _claim_turn(self, session_id: str) -> bool:
+        with self._running_lock:
+            if session_id in self._running:
+                return False
+            self._running.add(session_id)
+            return True
+
+    def _release_turn(self, session_id: str) -> None:
+        with self._running_lock:
+            self._running.discard(session_id)
+
+    def _reject_turn(
+        self, session: AgentSession, user_message: str, images: Optional[list[dict[str, str]]], error: str
+    ) -> dict[str, Any]:
+        """A turn refused before reaching the model: the person's message stays in the history, followed by the
+        reason as an assistant error record (shown in the chat, never sent to a model), so a reload doesn't lose it."""
+        user_rec: dict[str, Any] = stamp_message({"role": "user", "content": user_message})
+        if images:
+            user_rec["images"] = images
+        session.messages.append(user_rec)
+        session.messages.append(stamp_message({"role": "assistant", "content": error, "error": True}))
+        if session.title == "Nueva sesión" and user_message.strip():
+            session.title = user_message.strip().splitlines()[0][:56]
+        self.sessions.save_session(session)
+        return {"type": "error", "error": error}
 
     def strict_state(self, session_id: str) -> Optional[Any]:
         """The strict mode's phase state of *session_id* this process holds (its last turn), if any."""
@@ -388,6 +477,7 @@ class AgentHarness:
                 cfg.strict_audit_log,
                 cfg.strict_max_session_tokens,
                 cfg.strict_max_tool_output_chars,
+                cfg.strict_check_env,
             ],
             sort_keys=True,
             default=str,
@@ -410,6 +500,7 @@ class AgentHarness:
                 allowed_scope_files=list(cfg.strict_allowed_scope),
                 context_server=cfg.ck_server_name or "context-kernel",
                 require_context=cfg.strict_require_context,
+                check_env=cfg.strict_check_env,
             )
             if not cfg.strict_require_context:
                 # No engine: nothing to inject at the turn's start nor to fill in engine calls.
@@ -949,6 +1040,8 @@ class AgentHarness:
                 else:
                     out.append({"role": "user", "content": text})
             elif role == "assistant":
+                if m.get("error"):
+                    continue  # a refused turn's reason: the harness's words, not the model's
                 item: dict[str, Any] = {"role": "assistant", "content": m.get("content", "")}
                 if m.get("tool_calls"):
                     item["tool_calls"] = m["tool_calls"]
@@ -1030,6 +1123,8 @@ class AgentHarness:
                 else:
                     out.append({"role": "user", "content": text})
             elif role == "assistant":
+                if m.get("error"):
+                    continue  # a refused turn's reason: the harness's words, not the model's
                 blocks: list[dict[str, Any]] = []
                 text = str(m.get("content") or "")
                 if text:
@@ -1375,13 +1470,44 @@ class AgentHarness:
         images: Optional[list[dict[str, str]]] = None,
         permission_callback: Optional[Callable[[dict[str, Any]], Awaitable[tuple[PermissionDecision, str]]]] = None,
     ) -> AsyncIterator[dict[str, Any]]:
+        """One turn of *session_id*: its events, ending in `done` (or an `error` if refused before the model).
+
+        One turn at a time per session: while one runs (`is_running`) another only yields an `error` and leaves the
+        history untouched. The claim is released however the turn ends (finished, failed, aborted, closed early)."""
+        if not self._claim_turn(session_id):
+            yield {"type": "error", "error": TURN_IN_PROGRESS}
+            return
+        turn = self._run_turn(session_id, user_message, endpoint_info, workspace_override, images, permission_callback)
+        try:
+            async for ev in turn:
+                yield ev
+        finally:
+            try:
+                await turn.aclose()  # closed early by the caller: the turn's own cleanup runs now
+            finally:
+                self._release_turn(session_id)
+
+    async def _run_turn(
+        self,
+        session_id: str,
+        user_message: str,
+        endpoint_info: EndpointInfo,
+        workspace_override: Optional[str],
+        images: Optional[list[dict[str, str]]],
+        permission_callback: Optional[Callable[[dict[str, Any]], Awaitable[tuple[PermissionDecision, str]]]],
+    ) -> AsyncIterator[dict[str, Any]]:
         session = self.sessions.get_session(session_id)
         if session is None:
             raise ValueError(f"Sesión no encontrada: {session_id}")
 
         ep = self.resolve_endpoint(endpoint_info)
         if not ep.ready or not ep.base_url:
-            yield {"type": "error", "error": ep.reason or "No hay servidor LLM activo ni endpoint personalizado configurado."}
+            yield self._reject_turn(
+                session,
+                user_message,
+                images,
+                ep.reason or "No hay servidor LLM activo ni endpoint personalizado configurado.",
+            )
             return
 
         cfg = self.get_config()
@@ -1389,7 +1515,7 @@ class AgentHarness:
         ep = self.with_session_model(ep, session)
         refusal = await self.check_session_model(session_id, endpoint_info, session.chosen_model)
         if refusal:
-            yield {"type": "error", "error": refusal}
+            yield self._reject_turn(session, user_message, images, refusal)
             return
         if cfg.ck_confidential or session.confidential:
             await verify_remote_router(ep)  # an OmniLLm router on another machine: is this an NDA key?
@@ -1397,7 +1523,7 @@ class AgentHarness:
         verified = is_verified_confidential_session(cfg.ck_confidential, ep)
         if session.confidential and not verified:
             # Sticky: NDA material is in this history; switching providers must not send it to the cloud.
-            yield {"type": "error", "error": confidential_session_refusal(ep.provider_name)}
+            yield self._reject_turn(session, user_message, images, confidential_session_refusal(ep.provider_name))
             return
         ck_prefix = mcp_tool_prefix(cfg.ck_server_name or "context-kernel")
         ws = (workspace_override or session.workspace or cfg.workspace_dir or self.default_workspace).strip()
@@ -1465,14 +1591,15 @@ class AgentHarness:
             strict = self.strict_for(cfg, ep)
             tool_names = {str((t.get("function") or {}).get("name") or "") for t in tools if isinstance(t, dict)}
             if strict.cfg.require_context and strict.cfg.context_tool not in tool_names:
-                yield {
-                    "type": "error",
-                    "error": (
-                        "El modo estricto necesita el motor de Context Kernel: añade el servidor MCP "
-                        f"«{strict.cfg.context_server}» en la configuración MCP, desactiva el modo estricto o usa el "
-                        "ciclo estricto sin motor (strict_require_context)."
-                    ),
-                }
+                error = (
+                    "El modo estricto necesita el motor de Context Kernel: añade el servidor MCP "
+                    f"«{strict.cfg.context_server}» en la configuración MCP, desactiva el modo estricto o usa el "
+                    "ciclo estricto sin motor (strict_require_context)."
+                )
+                # The request is already in the history: the reason follows it, as for the refusals above.
+                session.messages.append(stamp_message({"role": "assistant", "content": error, "error": True}))
+                self.sessions.save_session(session)
+                yield {"type": "error", "error": error}
                 return
             tools = [*tools, *strict.tool_schemas()]
         trust_info = self.get_workspace_trust(str(ws_path))
@@ -1499,7 +1626,14 @@ class AgentHarness:
             strict_text = strict.system_prompt(session_id, str(ws_path))
             if strict_text:
                 system_prompt = f"{system_prompt}\n\n{strict_text}"
-            start = await strict.begin_turn(session_id, str(ws_path), user_message, call_mcp, server_context=server_context)
+            start = await strict.begin_turn(
+                session_id,
+                str(ws_path),
+                user_message,
+                call_mcp,
+                server_context=server_context,
+                protected_paths=self.strict_protected_paths(session, ws_path),
+            )
             # The context precedes the user's request, as reference material: the request stays last.
             at = len(session.messages) - 1
             # Stamped with the request's time: they sit before it in the history.
@@ -1698,10 +1832,9 @@ class AgentHarness:
                         elif ext_owner is not None:
                             tool_images = []
                             screenshot_url = ""
-                            try:
-                                ok, output = await ext_owner.execute_tool(session, fn_name, parsed_args, ws_path)
-                            except Exception as exc:  # noqa: BLE001 - the model gets the error, the turn goes on
-                                ok, output = False, f"Error en {fn_name}: {type(exc).__name__}: {exc}"
+                            ok, output = await self._run_extension_tool(
+                                ext_owner, session, fn_name, parsed_args, ws_path, abort_ev
+                            )
                             save()
                         else:
                             mcp_target = self.mcp.resolve_tool_target(fn_name)

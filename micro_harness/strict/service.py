@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Optional
@@ -75,12 +77,13 @@ from micro_harness.strict.standards import (
     standards_checks,
     summarize_standards,
 )
-from micro_harness.strict.verification import VerificationCheck, format_report, run_verification
+from micro_harness.strict.verification import VerificationCheck, format_report, minimal_check_env, run_verification
 
 # A Context Kernel engine call: (qualified tool name, arguments) -> (ok, text).
 EngineCaller = Callable[[str, dict[str, Any]], Awaitable[tuple[bool, str]]]
 
 TurnMode = Literal["auto", "consulta", "cambio"]
+CheckEnv = Literal["inherit", "minimal"]
 SHELL_TOOLS: frozenset[str] = frozenset({"bash"})
 
 
@@ -102,6 +105,9 @@ class StrictConfig:
     max_stop_steers: int = 5
     # Commands the harness runs in VERIFY; the model cannot choose or skip them. The profile adds its own.
     checks: list[VerificationCheck] = field(default_factory=list)
+    # The checks' environment: the service's own («inherit») or only its allowlisted part («minimal»,
+    # `verification.minimal_check_env`: no keys or tokens of the service reach the code under test).
+    check_env: CheckEnv = "inherit"
     standards_file: str = DEFAULT_STANDARDS_FILE
     requirements_dir: str = DEFAULT_REQUIREMENTS_DIR
     chat_specs_file: str = ""
@@ -163,6 +169,9 @@ class _Session:
     verified_report: Optional[str] = None
     decisions: dict[str, GovernanceDecision] = field(default_factory=dict)
     stop_steers: int = 0
+    # Paths the product protects this turn (`HarnessExtension.strict_protected_paths`): never written by the agent's
+    # file tools, never in a plan's scope, and a change to them fails the verification.
+    product_protected: list[str] = field(default_factory=list)
     handoff_active: bool = False
     handoff_briefing: Optional[str] = None
     handoff_meta: dict[str, Optional[str]] = field(default_factory=dict)
@@ -172,6 +181,26 @@ class _Session:
     grace_used: bool = False
     warned: bool = False
     call_seq: int = 0
+
+
+def _protected_entries(paths: Optional[Sequence[str]], workspace: str) -> list[str]:
+    """A product's protected paths as scope entries: `/` separators, and an existing folder ending in `/`."""
+    out: list[str] = []
+    for raw in paths or []:
+        if not isinstance(raw, str):
+            continue
+        entry = raw.strip().replace("\\", "/")
+        if not entry:
+            continue
+        if not entry.endswith("/") and workspace:
+            try:
+                if (Path(workspace) / entry).is_dir():
+                    entry += "/"
+            except OSError:
+                pass
+        if entry not in out:
+            out.append(entry)
+    return out
 
 
 def _jsonable(value: Any) -> Any:
@@ -321,9 +350,9 @@ class StrictHarness:
             )
         lines = ["## Protocolo Estricto de Contexto (Context Kernel)"]
         if self.cfg.turn_mode == "auto":
+            where = "(`modo=` en «[KAG/CAG Snapshot]»)" if self.cfg.require_context else "(«[Modo del turno]»)"
             lines += [
-                "Cada turno es una CONSULTA o un CAMBIO; el harness lo indica al comienzo del turno (`modo=` en "
-                "«[KAG/CAG Snapshot]»).",
+                f"Cada turno es una CONSULTA o un CAMBIO; el harness lo indica al comienzo del turno {where}.",
                 "CONSULTA (solo lectura): usa el contexto del motor; si te falta algo lee y busca (read, grep, glob) sin "
                 "plan; no se permite editar; responde directamente. Si el usuario pide modificar algo, explícale que el "
                 "turno es de consulta y que repita la petición empezando por `/cambio`.",
@@ -369,16 +398,21 @@ class StrictHarness:
         user_text: str,
         call_engine: Optional[EngineCaller],
         server_context: str = "",
+        protected_paths: Optional[Sequence[str]] = None,
     ) -> TurnStart:
         """Start a turn: a fresh cycle, the handoff, the request kind and the initial context.
 
         ``server_context``: the project whose context OmniLLm's router adds to this turn itself (the team's single
         context, spec/ecosistema.md §2). The harness then doesn't fetch it too: the context counts as loaded and the
-        model is told where it is."""
+        model is told where it is.
+
+        ``protected_paths``: workspace-relative paths a product protects this turn besides the profile and the
+        requirements (``HarnessExtension.strict_protected_paths``)."""
         sess = self._session(session_id, workspace)
         fresh = _Session(workspace=workspace, state=sess.state)
         sess.__dict__.update({k: v for k, v in fresh.__dict__.items() if k not in ("state", "call_seq")})
         sess.state.reset(self._initial_state())
+        sess.product_protected = _protected_entries(protected_paths, workspace)
         st = sess.state
         out = TurnStart()
 
@@ -442,15 +476,19 @@ class StrictHarness:
             if turn_reqs:
                 injected.append(turn_reqs)
         kind = sess.request_kind
-        snapshot = kag.snapshot_text(
-            st.phase,
-            st.scope_files,
-            st.citations,
-            self.cfg.default_context_budget,
-            kind.kind if kind else None,
-            kind.reason if kind else "",
-        )
-        out.injected = [snapshot, *injected]
+        if self.cfg.require_context:
+            snapshot: Optional[str] = kag.snapshot_text(
+                st.phase,
+                st.scope_files,
+                st.citations,
+                self.cfg.default_context_budget,
+                kind.kind if kind else None,
+                kind.reason if kind else "",
+            )
+        else:
+            # Without the engine there is no KAG/CAG state to show: only the turn's kind, when it was classified.
+            snapshot = kag.turn_mode_text(kind.kind, kind.reason) if kind else None
+        out.injected = [snapshot, *injected] if snapshot else injected
         out.events.append(self.state_event(session_id))
         return out
 
@@ -603,6 +641,7 @@ class StrictHarness:
             always_allowed_tools=frozenset(self._phase_tool_names()),
             protected_files=tuple(self._protected_paths(sess)),
             read_roots=tuple(self.cfg.read_roots),
+            write_protected=tuple(sess.product_protected),
         )
         decision = gate_mod.evaluate_gate_decision(tool_name, args, st, opts, sess.workspace)
         if decision is not None:
@@ -879,6 +918,14 @@ class StrictHarness:
                 )
         if st.phase in ("verify", "register", "done"):
             return reject("plan:phase", "No se puede reemplazar el plan durante la verificación o el cierre.")
+        if sess.product_protected:
+            protected = [p for p in scope_files if is_in_scope(p, sess.product_protected, sess.workspace)]
+            if protected:
+                return reject(
+                    "plan:protected",
+                    f"El plan incluye rutas protegidas, que el agente no puede modificar: {', '.join(protected)}. "
+                    f"Quítalas de `scope_files` (protegidas en este turno: {', '.join(sess.product_protected)}).",
+                )
         selection = self._selection(sess, session_id)
         checked = validate_plan_requirements(
             self._requirements(sess), requirements, justification, selection=selection, scope_files=scope_files
@@ -934,7 +981,12 @@ class StrictHarness:
         try:
             before = snapshot_workspace(sess.workspace)
             problem = (
-                inspect_changes(baseline, before, st.scope_files, ["ck-standards.yml", *self._protected_paths(sess)])
+                inspect_changes(
+                    baseline,
+                    before,
+                    st.scope_files,
+                    ["ck-standards.yml", *self._protected_paths(sess), *sess.product_protected],
+                )
                 if baseline is not None
                 else "Falta el estado inicial del plan."
             )
@@ -947,7 +999,8 @@ class StrictHarness:
         sess.verified_snapshot = None
         st.phase = "verify"
         checks = [*self.cfg.checks, *standards_checks(standards)]
-        report = await run_verification(checks, sess.workspace, abort_event)
+        env = minimal_check_env(os.environ) if self.cfg.check_env == "minimal" else None
+        report = await run_verification(checks, sess.workspace, abort_event, env)
         # Outside every project there is nothing to verify with: the change passes, pending human review.
         unchecked = not checks and st.no_project is not None
         if unchecked:
@@ -958,9 +1011,15 @@ class StrictHarness:
         head = UNCHECKED_REPORT if unchecked else format_report(report, len(checks))
         try:
             after = snapshot_workspace(sess.workspace)
-            if changed_paths(before, after):
+            written = changed_paths(before, after)
+            if written:
                 report.passed = False
-                evidence = "Las comprobaciones modificaron el espacio de trabajo. Revisa los cambios y vuelve a verificar."
+                shown = ", ".join(written[:10]) + (f" y {len(written) - 10} más" if len(written) > 10 else "")
+                evidence = (
+                    f"Las comprobaciones modificaron el espacio de trabajo: {shown}. Lo que escriban las pruebas "
+                    "(o el código que ejecutan) debe ir a una carpeta temporal, no a la del proyecto. Revisa los cambios "
+                    "y vuelve a verificar."
+                )
             elif report.passed and baseline is not None:
                 evidence = evidence_summary(baseline, after)
                 sess.verified_snapshot = after

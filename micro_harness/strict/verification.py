@@ -16,7 +16,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 DEFAULT_CHECK_TIMEOUT_MS = 300_000
@@ -27,6 +27,47 @@ _NATIVE_WINDOWS_COMMANDS = re.compile(r'^(?:node|python|uv|git|bun)(?:\.exe)?$',
 _SAFE_CMD_PART = re.compile(r'^[\w@%+=:,./\\-]+$', re.ASCII)
 # Grace period to reap a killed process and drain its pipes before giving up on them.
 _KILL_GRACE_S = 5.0
+
+# What a check keeps of the service's environment with `strict_check_env = "minimal"`: enough to find the tools, run
+# them on POSIX and Windows and reuse uv's caches, and nothing else (no keys or tokens of the service).
+MINIMAL_ENV_NAMES: frozenset[str] = frozenset({
+    'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'TZ', 'TMPDIR', 'TEMP', 'TMP',
+    'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'PROGRAMDATA',
+    'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'UV_CACHE_DIR', 'UV_PYTHON_INSTALL_DIR',
+})
+MINIMAL_ENV_PREFIXES: tuple[str, ...] = ('LC_',)
+# How the service reaches the packages a check installs (`uv run --locked` downloads the locked wheels the first time):
+# a proxy, TLS inspection's certificates, an internal index, uv's own settings. Network settings, not secrets of the
+# service, so they are kept too, unless the value carries a user and password in a URL
+# (`http://user:pass@proxy:3128`): such a value is dropped, and those credentials go where uv reads them by itself
+# (`~/.netrc`).
+MINIMAL_ENV_NETWORK_NAMES: frozenset[str] = frozenset({
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+    'SSL_CERT_FILE', 'SSL_CERT_DIR',
+    'UV_NATIVE_TLS', 'UV_INDEX_URL', 'UV_DEFAULT_INDEX', 'UV_INDEX', 'UV_EXTRA_INDEX_URL', 'UV_INDEX_STRATEGY',
+    'UV_OFFLINE', 'UV_PYTHON_INSTALL_MIRROR', 'UV_CONFIG_FILE', 'XDG_CONFIG_HOME',
+})
+_URL_CREDENTIALS = re.compile(r'://[^/\s@]+@')
+
+
+def minimal_check_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """The allowlisted part of ``environ`` (``MINIMAL_ENV_NAMES`` plus ``LC_*``, and the network settings of
+    ``MINIMAL_ENV_NETWORK_NAMES`` whose value carries no credentials) for running checks.
+
+    Names are compared as written on POSIX and case-insensitively on Windows, where ``Path`` and ``PATH`` are the
+    same variable.
+    """
+    network = {n.upper() for n in MINIMAL_ENV_NETWORK_NAMES} if _IS_WINDOWS else MINIMAL_ENV_NETWORK_NAMES
+    out: dict[str, str] = {}
+    for name, value in environ.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        key = name.upper() if _IS_WINDOWS else name
+        if key in MINIMAL_ENV_NAMES or key.startswith(MINIMAL_ENV_PREFIXES):
+            out[name] = value
+        elif key in network and not _URL_CREDENTIALS.search(value):
+            out[name] = value
+    return out
 
 
 @dataclass
@@ -93,9 +134,15 @@ async def _kill_tree(proc: asyncio.subprocess.Process) -> None:
 
 
 async def run_check(
-    check: VerificationCheck, workspace: str, abort_event: asyncio.Event | None = None
+    check: VerificationCheck,
+    workspace: str,
+    abort_event: asyncio.Event | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> CheckResult:
-    """Run one check to completion (or timeout). Never raises: spawn errors are failed checks."""
+    """Run one check to completion (or timeout). Never raises: spawn errors are failed checks.
+
+    ``env``: the check's whole environment (e.g. ``minimal_check_env``); None inherits the service's.
+    """
     started = time.monotonic()
     if check.cwd:
         cwd = check.cwd if os.path.isabs(check.cwd) else os.path.abspath(os.path.join(workspace, check.cwd))
@@ -131,6 +178,8 @@ async def run_check(
         'stdout': subprocess.PIPE,
         'stderr': subprocess.PIPE,
     }
+    if env is not None:
+        common['env'] = dict(env)
     if _IS_WINDOWS:
         common['creationflags'] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -203,16 +252,17 @@ async def run_verification(
     checks: Sequence[VerificationCheck],
     workspace: str,
     abort_event: asyncio.Event | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> VerificationReport:
     """Run every check in order (all of them, so the model sees every failure at once).
 
-    An empty check list fails: a strict harness never accepts an unverifiable change.
+    An empty check list fails: a strict harness never accepts an unverifiable change. ``env`` as in ``run_check``.
     """
     results: list[CheckResult] = []
     for check in checks:
         if abort_event is not None and abort_event.is_set():
             break
-        results.append(await run_check(check, workspace, abort_event))
+        results.append(await run_check(check, workspace, abort_event, env))
     passed = len(checks) > 0 and len(results) == len(checks) and all(r.passed for r in results)
     return VerificationReport(passed=passed, results=results)
 

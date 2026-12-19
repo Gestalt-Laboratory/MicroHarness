@@ -234,6 +234,15 @@ def no_project_notice(reason: str, unavailable: bool) -> str:
     )
 
 
+def _mode_label(kind: str) -> str:
+    return "consulta (solo lectura)" if kind == "question" else "cambio (ciclo completo)"
+
+
+def turn_mode_text(kind: str, kind_reason: str = "") -> str:
+    """The turn's kind alone, injected instead of the snapshot when the strict mode runs without the engine."""
+    return f"[Modo del turno] modo={_mode_label(kind)}: {kind_reason}"
+
+
 def snapshot_text(
     phase: str,
     scope_files: list[str],
@@ -245,8 +254,7 @@ def snapshot_text(
     """The «[KAG/CAG Snapshot]» line injected at every turn's first step."""
     parts = ["[KAG/CAG Snapshot]"]
     if kind:
-        mode = "consulta (solo lectura)" if kind == "question" else "cambio (ciclo completo)"
-        parts.append(f"modo={mode}: {kind_reason}")
+        parts.append(f"modo={_mode_label(kind)}: {kind_reason}")
     parts += [
         f"phase={phase}",
         f"scope={','.join(scope_files) or 'none'}",
