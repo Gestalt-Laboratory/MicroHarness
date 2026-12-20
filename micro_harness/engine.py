@@ -186,6 +186,7 @@ class AgentConfig(BaseModel):
     max_steps: int = 20
     temperature: float = 0.3
     max_tokens: int = 8192
+    reasoning_effort: Literal["auto", "off", "low", "medium", "high", "xhigh"] = "auto"
     enable_core_tools: bool = True
     enable_mcp: bool = True
     enable_skills: bool = True
@@ -1160,11 +1161,13 @@ class AgentHarness:
         messages: list[dict[str, Any]],
         include_user_images: bool = True,
         include_tool_images: bool = True,
+        include_reasoning: bool = False,
     ) -> tuple[list[dict[str, Any]], bool]:
         out: list[dict[str, Any]] = []
         used_images = False
         recent_tool_imgs = cls._recent_tool_image_indices(messages) if include_tool_images else set()
         pending_tool_img_parts: list[dict[str, Any]] = []
+        last_user_idx = max((i for i, msg in enumerate(messages) if msg.get("role") == "user"), default=-1)
 
         def flush_tool_images() -> None:
             nonlocal pending_tool_img_parts
@@ -1223,6 +1226,10 @@ class AgentHarness:
                 if m.get("error"):
                     continue  # a refused turn's reason: the harness's words, not the model's
                 item: dict[str, Any] = {"role": "assistant", "content": m.get("content", "")}
+                if include_reasoning and idx > last_user_idx and m.get("reasoning"):
+                    r_text = str(m["reasoning"])
+                    if len(r_text) <= 8000:
+                        item["reasoning_content"] = r_text
                 if m.get("tool_calls"):
                     item["tool_calls"] = m["tool_calls"]
                     if not item["content"]:
@@ -1921,10 +1928,18 @@ class AgentHarness:
                                 client, ep, system_prompt, api_msgs, step_tools, cfg, abort_ev
                             )
                         else:
+                            model_low = (ep.model or "").lower()
+                            include_reasoning = (
+                                ep.engine in ("strata", "basalt")
+                                or "qwen4" in model_low
+                                or "deepseek" in model_low
+                                or "kimi" in model_low
+                            )
                             sanitized, used_images = self._sanitize_history_for_api(
                                 session.messages,
                                 include_user_images=include_user_imgs,
                                 include_tool_images=include_tool_imgs,
+                                include_reasoning=include_reasoning,
                             )
                             api_messages = [
                                 {"role": "system", "content": system_prompt},
@@ -1938,6 +1953,8 @@ class AgentHarness:
                                 "temperature": cfg.temperature,
                                 "max_tokens": cfg.max_tokens,
                             }
+                            if cfg.reasoning_effort and cfg.reasoning_effort != "auto":
+                                payload["reasoning_effort"] = cfg.reasoning_effort
                             if step_tools:
                                 payload["tools"] = step_tools
                                 payload["tool_choice"] = "auto"
@@ -2026,24 +2043,37 @@ class AgentHarness:
                         fn = tc.get("function") or {}
                         fn_name = str(fn.get("name") or "")
                         raw_args = fn.get("arguments") or "{}"
+                        args_parse_error: Optional[str] = None
                         try:
                             parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
                             if not isinstance(parsed_args, dict):
+                                args_parse_error = (
+                                    f"Los argumentos JSON para `{fn_name}` deben ser un objeto JSON válido "
+                                    f"(recibido: {type(parsed_args).__name__}). No se ejecutó la herramienta."
+                                )
                                 parsed_args = {}
-                        except json.JSONDecodeError:
+                        except json.JSONDecodeError as exc:
+                            raw_len = len(raw_args) if isinstance(raw_args, str) else 0
+                            args_parse_error = (
+                                f"Error al parsear argumentos JSON de `{fn_name}` ({raw_len} chars, {exc.msg}). "
+                                "Probablemente la salida se truncó o contenía JSON inválido. "
+                                "No se ejecutó la herramienta: divide el contenido en archivos más pequeños "
+                                "y modulares o verifica el escapado JSON antes de reintentar."
+                            )
                             parsed_args = {}
 
                         strict_denial: Optional[str] = None
                         # An extension's own tool: the product's trusted code, outside the gate and the approvals.
                         ext_owner = self.extension_for(fn_name) if fn_name in offered_tools else None
-                        if strict is not None and fn_name in offered_tools and ext_owner is None:
-                            parsed_args, strict_denial = strict.prepare_call(session_id, fn_name, parsed_args, tc_id)
-                        elif strict is not None and ext_owner is not None:
-                            # Outside the gate, but not once the agent asked the person (`ask_user`).
-                            strict_denial = strict.extension_call_denial(session_id, fn_name, tc_id)
-                        elif strict is None and light_lock is not None:
-                            # Light mode after `[confidencial]`: only read-only engine tools until the next turn.
-                            strict_denial = confidential_lock_denial(fn_name, ck_prefix, light_lock)
+                        if args_parse_error is None:
+                            if strict is not None and fn_name in offered_tools and ext_owner is None:
+                                parsed_args, strict_denial = strict.prepare_call(session_id, fn_name, parsed_args, tc_id)
+                            elif strict is not None and ext_owner is not None:
+                                # Outside the gate, but not once the agent asked the person (`ask_user`).
+                                strict_denial = strict.extension_call_denial(session_id, fn_name, tc_id)
+                            elif strict is None and light_lock is not None:
+                                # Light mode after `[confidencial]`: only read-only engine tools until the next turn.
+                                strict_denial = confidential_lock_denial(fn_name, ck_prefix, light_lock)
 
                         yield {
                             "type": "tool_call",
@@ -2053,7 +2083,12 @@ class AgentHarness:
                         }
 
                         live_cfg = self.get_config()
-                        if fn_name not in offered_tools:
+                        if args_parse_error is not None:
+                            tool_images = []
+                            screenshot_url = ""
+                            ok = False
+                            output = args_parse_error
+                        elif fn_name not in offered_tools:
                             tool_images = []
                             screenshot_url = ""
                             ok = False
