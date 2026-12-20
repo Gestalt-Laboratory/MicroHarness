@@ -101,7 +101,7 @@ export function ProjectForm({ initial, submitLabel, onSubmit, onCancel, extra }:
   )
 }
 
-export const SETTING_FIELDS = ['name', 'description', 'repo_path', 'vault_path', 'index_db_path', 'docs_paths', 'domain', 'embeddings', 'http_port', 'public_host']
+export const SETTING_FIELDS = ['name', 'description', 'repo_path', 'vault_path', 'index_db_path', 'docs_paths', 'domain', 'embeddings', 'data_use', 'http_port', 'public_host']
 export const SETTING_LABELS: Record<string, string> = {
   name: 'Nombre',
   description: 'Descripción',
@@ -113,8 +113,17 @@ export const SETTING_LABELS: Record<string, string> = {
   http_port: 'Puerto del motor HTTP',
   public_host: 'Host público del túnel',
   confidential: 'Confidencial (NDA)',
+  data_use: 'Uso de los datos',
   docs_paths: 'Documentación funcional',
 }
+// Para qué pueden usarse los chats del proyecto fuera de él (spec/session_hub.md §9 de Context Kernel).
+export const DATA_USES: Array<[string, string, string]> = [
+  ['prohibido', 'Prohibido', 'Sus chats no salen en ningún dataset.'],
+  ['evaluacion', 'Solo evaluación', 'Sus chats pueden entrar en conjuntos para medir modelos o el harness, nunca para entrenar.'],
+  ['entrenamiento', 'Evaluación y entrenamiento', 'Sus chats pueden usarse también para entrenar o ajustar modelos.'],
+]
+export const dataUseLabel = (v: unknown): string => DATA_USES.find(([k]) => k === v)?.[1] || 'Prohibido'
+
 export const EMBEDDING_INFO: Record<string, string> = {
   hash: 'Sin red ni coste: vectores deterministas a partir del texto. Es lo que mejor ha medido en los benchmarks y lo que usa el modo confidencial.',
   local: 'Un servidor de embeddings en este equipo (LM Studio u otro compatible con OpenAI en 127.0.0.1). No sale nada del equipo.',
@@ -158,6 +167,12 @@ export function settingsConsequences(saved: Record<string, any>, form: Record<st
     out.push({
       tone: 'danger',
       text: 'Al quitar la marca confidencial, cualquier sesión de MicroHarness (no sólo una sesión confidencial de MicroHarness) abrirá el proyecto y se podrán usar agentes en la nube con su código. Hazlo sólo si el código ya no está bajo NDA.',
+    })
+  }
+  if (changed.has('data_use') && form.data_use && form.data_use !== 'prohibido') {
+    out.push({
+      tone: 'warning',
+      text: `Sus chats podrán exportarse para ${form.data_use === 'entrenamiento' ? 'evaluar y entrenar' : 'evaluar'} modelos (ck-hub dataset), con los secretos de forma conocida tapados. Hazlo sólo si su contenido puede usarse así.`,
     })
   }
   if (changed.has('embeddings')) {
@@ -204,6 +219,7 @@ export function SettingsTab({ project, notify, reloadProjects, onDeleted }: TabP
   const pid = encodeURIComponent(project.project_id)
   const saved: Record<string, any> = {
     ...Object.fromEntries(SETTING_FIELDS.map((k) => [k, settingValue(project[k])])),
+    data_use: project.data_use || 'prohibido',
     confidential: !!project.confidential,
   }
   const [form, setForm] = useState<Record<string, any>>(saved)
@@ -300,7 +316,9 @@ export function SettingsTab({ project, notify, reloadProjects, onDeleted }: TabP
             checked={confidential}
             disabled={locked}
             style={{ marginTop: 4 }}
-            onChange={(e) => setForm(withConfidential(form as { embeddings: string }, e.target.checked))}
+            onChange={(e) =>
+              setForm({ ...withConfidential(form as { embeddings: string }, e.target.checked), ...(e.target.checked ? { data_use: 'prohibido' } : {}) })
+            }
           />
           <span>
             <span style={{ display: 'block', fontWeight: 500 }}>Confidencial (NDA)</span>
@@ -310,6 +328,16 @@ export function SettingsTab({ project, notify, reloadProjects, onDeleted }: TabP
             </span>
           </span>
         </label>
+        <Field label={confidential ? 'Uso de los datos (confidencial: prohibido)' : 'Uso de los datos'}>
+          <select style={S.select} name="data_use" value={form.data_use || 'prohibido'} disabled={locked || confidential} onChange={set('data_use')}>
+            {DATA_USES.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <p style={{ ...S.muted, margin: 0 }}>{DATA_USES.find(([k]) => k === (form.data_use || 'prohibido'))?.[2]}</p>
       </SettingsSection>
       {confidential ? null : (
         <SettingsSection title="Conector para ChatGPT" intro="El motor HTTP de solo lectura que usa ChatGPT a través de un túnel (pestaña Agentes).">

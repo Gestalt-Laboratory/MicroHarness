@@ -254,6 +254,11 @@ describe('Proyecto: formulario y Ajustes', () => {
         .map((c) => c.text)
         .join(' '),
     ).toMatch(/no mueve ningún fichero.*lista de chats cambia/)
+    const train = { ...saved, data_use: 'prohibido' }
+    expect(settingsChanges(train, { ...train, data_use: 'entrenamiento' })).toEqual([['data_use', 'prohibido', 'entrenamiento']])
+    expect(settingsConsequences(train, { ...train, data_use: 'entrenamiento' })[0].text).toMatch(/evaluar y entrenar modelos/)
+    expect(settingsConsequences(train, { ...train, data_use: 'evaluacion' })[0].text).toMatch(/para evaluar modelos/)
+    expect(settingsConsequences({ ...train, data_use: 'evaluacion' }, train)).toEqual([])
 
     // Nothing changed yet: no save bar.
     const tab = html(
@@ -268,6 +273,16 @@ describe('Proyecto: formulario y Ajustes', () => {
     expect(textOf(tab)).toMatch(/3 notas/)
     expect(textOf(tab)).toMatch(/Sin red ni coste/)
     expect(textOf(tab)).not.toMatch(/dsh/)
+    expect(textOf(tab)).toMatch(/Uso de los datos.*Prohibido.*no salen en ningún dataset/)
+    const nda = html(
+      <SettingsTab
+        project={{ project_id: 'demo', session_count: 0, ...saved, confidential: true, data_use: 'entrenamiento' }}
+        notify={() => {}}
+        reloadProjects={() => {}}
+        onDeleted={() => {}}
+      />,
+    )
+    expect(textOf(nda)).toMatch(/Uso de los datos \(confidencial: prohibido\)/)
   })
 })
 
