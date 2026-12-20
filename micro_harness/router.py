@@ -135,8 +135,8 @@ def create_agent_router(
         if not workspace_within(raw, roots):
             raise HTTPException(
                 status_code=403,
-                detail="Desde otro equipo sólo se puede usar el workspace configurado o uno de confianza; las demás "
-                "carpetas se eligen en este equipo.",
+                detail="Desde otro equipo, o sin ser administrador de la Plataforma, sólo se puede usar el workspace "
+                "configurado o uno de confianza; las demás carpetas las elige un administrador en este equipo.",
             )
 
     @router.get("/status")

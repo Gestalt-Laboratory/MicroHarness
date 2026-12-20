@@ -27,12 +27,13 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
 from micro_harness.context_kernel import is_verified_confidential_session
-from micro_harness.local_only import is_loopback_host, parse_host_port
+from micro_harness.local_only import is_loopback_host, parse_host_port, platform_role_restricted
 from micro_harness.strict.chat_selections import chat_specs_file, read_chat_selections
 from micro_harness.strict.kag import chat_projects_file
 
 DEFAULT_HUB_URL = "http://127.0.0.1:8765"
-LOCAL_ONLY_ERROR = "Esta acción sólo está disponible con MicroHarness abierto en este equipo (localhost)."
+LOCAL_ONLY_ERROR = ("Esta acción sólo está disponible con MicroHarness abierto en este equipo (localhost), o para un "
+                    "administrador de la Plataforma.")
 
 SESSION_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")
 CAPABILITY_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,80}$")
@@ -117,7 +118,10 @@ def is_local_only(method: str, path: str) -> bool:
 
 
 def is_local_request(request: Request) -> bool:
-    """True when the page was opened on this machine: loopback `Host` and a loopback client."""
+    """True when the page was opened on this machine: loopback `Host` and a loopback client, and the Plataforma's
+    gateway didn't mark it for someone who isn't an administrator."""
+    if platform_role_restricted(request.scope):
+        return False
     host, _ = parse_host_port(request.headers.get("host", ""))
     if not is_loopback_host(host):
         return False

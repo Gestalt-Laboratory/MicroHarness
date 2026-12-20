@@ -106,8 +106,29 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+#: Header with which the Plataforma's gateway says the role of the person behind a request (`administrador`,
+#: `desarrollador`, `lector`). It can only take rights away: any role but `administrador` makes the request count as
+#: remote (`is_remote_scope`), so the routes kept for this machine (`lan_restricted_prefixes`, the hub's local-only
+#: actions, any workspace) are refused, whoever sent it.
+PLATFORM_ROLE_HEADER = "x-plataforma-rol"
+PLATFORM_ROLE_SCOPE_KEY = "plataforma_rol"
+PLATFORM_ADMIN_ROLE = "administrador"
+
+
+def platform_role_restricted(scope: Any) -> bool:
+    """Whether the gateway marked the request with a role that isn't `administrador`."""
+    role = scope.get(PLATFORM_ROLE_SCOPE_KEY) if hasattr(scope, "get") else None
+    return bool(role) and role != PLATFORM_ADMIN_ROLE
+
+
 def is_remote_scope(scope: Any) -> bool:
-    """Whether an ASGI request comes from another machine (a non-loopback client address)."""
+    """Whether an ASGI request comes from another machine (a non-loopback client address), or the Plataforma's gateway
+    sent it for someone who isn't an administrator (`PLATFORM_ROLE_HEADER`)."""
+    return client_is_remote(scope) or platform_role_restricted(scope)
+
+
+def client_is_remote(scope: Any) -> bool:
+    """Whether the request's client address is not loopback."""
     client = scope.get("client") if hasattr(scope, "get") else None
     if not client or not isinstance(client, (tuple, list)):
         return False
@@ -613,7 +634,7 @@ class LocalOnlyMiddleware:
 
     @staticmethod
     def _is_remote_client(scope: Scope) -> bool:
-        return is_remote_scope(scope)
+        return client_is_remote(scope)
 
     @staticmethod
     async def _send_text(
@@ -878,6 +899,12 @@ class LocalOnlyMiddleware:
                 await self._send_text(send, 401, "Solicitud rechazada: falta el token interno del servicio.")
                 return
 
+        role = headers.get(PLATFORM_ROLE_HEADER, "").strip().lower()
+        if role:
+            scope[PLATFORM_ROLE_SCOPE_KEY] = role
+        else:
+            scope.pop(PLATFORM_ROLE_SCOPE_KEY, None)
+
         expected_token = self._effective_token()
         path = str(scope.get("path") or "/")
         is_https = str(scope.get("scheme") or "").lower() == "https"
@@ -928,7 +955,9 @@ class LocalOnlyMiddleware:
                 )
                 return
 
-        if expected_token and self._is_remote_client(scope) and self._lan_restricted_prefixes:
+        if self._lan_restricted_prefixes and (
+            (expected_token and self._is_remote_client(scope)) or platform_role_restricted(scope)
+        ):
             method = str(scope.get("method") or "").upper()
             if any(_restricted(rule, method, path) for rule in self._lan_restricted_prefixes):
                 if scope["type"] == "websocket":

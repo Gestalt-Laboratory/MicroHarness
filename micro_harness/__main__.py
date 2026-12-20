@@ -70,6 +70,13 @@ LAN_RESTRICTED_PREFIXES: tuple[str, ...] = (
     "/api/ck/specs-draft",
     "PUT /api/agent/config",
     "POST /api/agent/workspace/trust",
+    # Administration that only a person at this machine (or a Plataforma administrator) may do.
+    "PUT /api/agent/prompts",
+    "POST /api/agent/prompts",
+    "POST /api/agent/providers",
+    "PUT /api/agent/skills",
+    "DELETE /api/agent/skills",
+    "POST /api/updates",
 )
 
 
