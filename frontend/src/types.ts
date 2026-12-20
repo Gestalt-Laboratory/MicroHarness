@@ -359,6 +359,8 @@ export interface ProviderUserConfig {
   api_key: string
   model: string
   api_format?: 'openai' | 'anthropic' | null
+  /** El endpoint es un motor local, no un proxy: sólo así una URL loopback vale para una sesión confidencial (NDA). */
+  local_engine?: boolean
 }
 
 export interface AIProviderInfo {
@@ -464,10 +466,21 @@ export interface AgentConfig {
   base_url_override: string
   model_override: string
   api_key_override: string
+  base_url_override_local_engine?: boolean
   extra_system_note: string
   allowed_paths?: string[]
   tool_approvals?: Record<string, 'ask' | 'allow'>
   trusted_workspaces?: string[]
+  // Context Kernel and strict mode (micro_harness/engine.py AgentConfig).
+  strict_mode?: boolean
+  strict_turn_mode?: 'auto' | 'consulta' | 'cambio'
+  strict_checks?: Array<Record<string, unknown>>
+  strict_allowed_scope?: string[]
+  ck_server_name?: string
+  ck_confidential?: boolean
+  ck_hub_url?: string
+  ck_hub_autostart?: boolean
+  ck_repo_dir?: string
 }
 
 export interface WorkspaceTrustInfo {
@@ -501,6 +514,8 @@ export interface AgentStatus {
   provider_name?: string
   api_format?: 'openai' | 'anthropic'
   standalone?: boolean
+  // Context Kernel engine supervised by the Plataforma (MICROHARNESS_CK_ENGINE_URL)
+  ck_engine?: { managed: boolean; url: string; server_name: string; in_use: boolean }
 }
 
 export interface AgentPromptEntry {
@@ -540,9 +555,15 @@ export interface AgentSession {
   workspace: string
   created_at: number
   updated_at: number
+  /** Sticky: material confidencial (NDA) de Context Kernel entró en el historial. */
+  confidential?: boolean
+  model?: string
+  governance?: Record<string, unknown> | null
   messages: Array<{
     role: 'user' | 'assistant' | 'tool'
     content?: string
+    /** Set on context the strict mode injected (not typed by the person). */
+    injected?: string
     reasoning?: string
     images?: UploadedImage[]
     screenshot_url?: string

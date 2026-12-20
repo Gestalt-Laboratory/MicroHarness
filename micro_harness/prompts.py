@@ -160,24 +160,31 @@ def load_project_instructions(workspace: Path) -> str:
 class PromptStore:
     """Stores editable Markdown prompt templates on disk under `<agent_dir>/prompts`."""
 
-    def __init__(self, agent_dir: Path) -> None:
+    def __init__(self, agent_dir: Path, defaults: Optional[dict[str, str]] = None) -> None:
+        """*defaults* replaces the built-in text of some prompts (a product built on this engine, with its own
+        persona); the descriptions and the file-backed editing stay the same."""
+        self.builtins: dict[str, tuple[str, str]] = dict(BUILTIN_PROMPTS)
+        for name, text in (defaults or {}).items():
+            if name not in self.builtins:
+                raise KeyError(f"Prompt desconocido: {name}")
+            self.builtins[name] = (self.builtins[name][0], text)
         self.prompts_dir = ensure_private_dir(agent_dir / "prompts")
         self._ensure_defaults()
 
     def _path_for(self, name: str) -> Path:
-        if name not in BUILTIN_PROMPTS:
+        if name not in self.builtins:
             raise KeyError(f"Prompt desconocido: {name}")
         return self.prompts_dir / f"{name}.md"
 
     def _ensure_defaults(self) -> None:
-        for name, (_, default_text) in BUILTIN_PROMPTS.items():
+        for name, (_, default_text) in self.builtins.items():
             p = self.prompts_dir / f"{name}.md"
             if not p.exists():
                 write_private_text(p, default_text.rstrip() + "\n")
 
     def list_prompts(self) -> list[PromptEntry]:
         out: list[PromptEntry] = []
-        for name, (desc, default_text) in BUILTIN_PROMPTS.items():
+        for name, (desc, default_text) in self.builtins.items():
             p = self._path_for(name)
             content = p.read_text(encoding="utf-8", errors="replace") if p.exists() else default_text
             out.append(
@@ -193,7 +200,7 @@ class PromptStore:
         return out
 
     def get_prompt(self, name: str) -> PromptEntry:
-        desc, default_text = BUILTIN_PROMPTS[name]
+        desc, default_text = self.builtins[name]
         p = self._path_for(name)
         content = p.read_text(encoding="utf-8", errors="replace") if p.exists() else default_text
         return PromptEntry(
@@ -211,7 +218,7 @@ class PromptStore:
         return self.get_prompt(name)
 
     def reset_prompt(self, name: str) -> PromptEntry:
-        _, default_text = BUILTIN_PROMPTS[name]
+        _, default_text = self.builtins[name]
         return self.save_prompt(name, default_text.rstrip() + "\n")
 
     def render_system_prompt(

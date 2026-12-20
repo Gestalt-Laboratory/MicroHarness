@@ -20,6 +20,7 @@
 - **Skills transparentes autocreables (`skill`):** habilidades reutilizables en Markdown (`SKILL.md`) globales (`~/.micro_harness/skills/`) y por proyecto (`.microharness/skills/`), editables desde la pestaña **Skills** e inyectadas en el catálogo del system prompt.
 - **Prompts internos 100% transparentes y editables:** `system.md`, `tool_guidelines.md` y `compaction.md` guardados en texto plano Markdown (`~/.micro_harness/prompts/`) con carga automática de `AGENTS.md` / `CLAUDE.md` y vista previa exacta del prompt que recibe el modelo.
 - **Soporte MCP nativo:** servidores **MCP** por `stdio` y `http` JSON-RPC 2.0 editables en tarjeta o JSON directo (`mcp_servers.json`).
+  Un servidor `stdio` se arranca una vez y se reutiliza en las llamadas siguientes (se para tras 10 minutos sin uso; `MICROHARNESS_MCP_IDLE_S`, `0` = un proceso por llamada) y la sesión MCP por `http` se abre una vez. Con `MICROHARNESS_CK_ENGINE_URL` (y `MICROHARNESS_CK_ENGINE_TOKEN`), que pone la Plataforma, el servidor de Context Kernel es ese motor (sólo una URL de loopback) en lugar del de `mcp_servers.json`, salvo en una sesión confidencial, que sigue con su motor local. El router de OmniLLm cuenta como modelo local verificado en `127.0.0.1:7870` y en los puertos de `MICROHARNESS_OMNILLM_ROUTER_PORTS` o de los ajustes. Un router de OmniLLm en otro equipo de la compañía (declarado en los ajustes, en una dirección privada) sirve para una sesión confidencial sólo si confirma que su clave `omk_…` es de un cliente NDA.
 - **Servicio IA configurable (modelos cargados dinámicamente al conectar):**
   - **Locales:** **OmniLLm** (destacado con autodetección), **Ollama**, **llama.cpp**, **LM Studio**, **vLLM / SGLang**.
   - **Remotos / Cloud:** **GitHub Copilot / Models**, **Anthropic Claude** (API nativa `/v1/messages`), **Google Gemini**, **OpenAI**, **OpenRouter**, **OpenCode Go / Zen**, **DeepSeek**, **Groq**, **Mistral AI**, **xAI (Grok)**, **Together AI** y **Endpoint personalizado**.
@@ -56,7 +57,15 @@ python -m micro_harness --workspace /tu/proyecto --base-url http://127.0.0.1:808
 
 # Servidor FastAPI + UI web en puerto 8787
 python -m micro_harness --serve --port 8787
+
+# Sin interfaz: un turno, sus eventos como líneas JSON y una línea final `summary` (código de salida 1 si hubo error)
+python -m micro_harness --headless --json --workspace /tu/proyecto --base-url http://127.0.0.1:8080/v1 \
+  --model <id> [--api-key-env VAR] [--mcp-config servidores.json] [--strict [--no-context-engine]] "<petición>"
 ```
+
+El modo sin interfaz (`micro_harness/headless.py`, `--headless --help` para todas las opciones) es el que usa la
+evaluación de agente de Context Kernel: no abre navegador ni pide permisos (`allow_all`), confía en el workspace y no
+guarda nada en los ajustes del usuario (la configuración y los servidores MCP viven sólo en ese proceso).
 
 ---
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -88,9 +89,56 @@ def parse_origin(value: str) -> tuple[str, str, Optional[int]]:
 
 
 def is_loopback_host(host: str) -> bool:
-    """Return True when *host* resolves purely to loopback."""
+    """Return True when *host* is a loopback literal: `localhost`, an IPv4 in 127.0.0.0/8 or `::1`.
+
+    Accepts a bare host, `host:port`, a bracketed IPv6 (`[::1]:8080`) or an origin URL. A name that merely starts
+    with `127.` (`127.evil.example`) is a DNS name anyone can point anywhere, so it is not loopback.
+    """
     clean = host_name(host)
-    return clean in LOCAL_HOSTS or clean.startswith("127.")
+    if not clean:
+        # `host_name` can't parse a bare IPv6 without brackets (`::1`): try the raw value as an address.
+        clean = (host or "").strip().strip("[]").lower()
+    if clean == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(clean.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def is_remote_scope(scope: Any) -> bool:
+    """Whether an ASGI request comes from another machine (a non-loopback client address)."""
+    client = scope.get("client") if hasattr(scope, "get") else None
+    if not client or not isinstance(client, (tuple, list)):
+        return False
+    ip = str(client[0] or "").strip().lower()
+    if not ip:
+        return False
+    # TestClient uses 'testclient'; treat only explicit remote/non-loopback IPs as remote
+    if ip in ("testclient", "127.0.0.1", "::1", "localhost") or ip.startswith("127."):
+        return False
+    return True
+
+
+def _real(raw: str) -> Optional[Path]:
+    try:
+        return Path(os.path.realpath(Path(raw).expanduser()))
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def workspace_within(raw: str, roots: Iterable[str]) -> bool:
+    """Whether the folder *raw* is one of *roots* or inside one (real paths: a link can't lead out of them)."""
+    target = _real(raw)
+    if target is None:
+        return False
+    for root in roots:
+        if not str(root or "").strip():
+            continue
+        base = _real(str(root))
+        if base is not None and (target == base or target.is_relative_to(base)):
+            return True
+    return False
 
 
 def hosts_from_env(var_name: str) -> list[str]:
@@ -456,8 +504,25 @@ def _selected_ws_subprotocol(headers: dict[str, str]) -> Optional[bytes]:
     return None
 
 
+def _restricted(rule: str, method: str, path: str) -> bool:
+    """Whether a LAN-restricted rule covers this request: a path prefix (every method) or `METHOD /prefix`."""
+    verb, sep, prefix = rule.partition(" ")
+    if not sep:
+        return path.startswith(rule)
+    return method == verb.upper() and path.startswith(prefix.strip())
+
+
+# Header that carries the internal token (`internal_token_env_var`): set by whoever hosts this service (the Plataforma's
+# gateway and supervisor), never by a browser.
+INTERNAL_TOKEN_HEADER = "x-internal-token"
+
+
 class LocalOnlyMiddleware:
-    """Reject HTTP/WS requests from other origins/ports, unexpected hosts, or unauthenticated LAN callers."""
+    """Reject HTTP/WS requests from other origins/ports, unexpected hosts, or unauthenticated LAN callers.
+
+    With `internal_token_env_var` set and that variable holding a value, every request must also carry it in
+    `X-Internal-Token`, loopback included: a host that supervises this service (the Plataforma) makes it answer only to
+    itself, not to any other program on the machine."""
 
     def __init__(
         self,
@@ -471,8 +536,10 @@ class LocalOnlyMiddleware:
         lan_restricted_prefixes: Iterable[str] = (),
         cookie_name: str = "",
         auth_path: str = LAN_AUTH_PATH,
+        internal_token_env_var: str = "",
     ) -> None:
         self.app = app
+        self._internal_token_env_var = internal_token_env_var
         self._extra_hosts = list(extra_hosts)
         self._env_var = env_var
         self._allowed_origins = list(allowed_origins)
@@ -493,6 +560,8 @@ class LocalOnlyMiddleware:
         self.allowed_origins_set = self._build_origin_set()
 
         env_vars = [self._auth_token_env_var] if self._auth_token_env_var else []
+        if self._internal_token_env_var:
+            env_vars.append(self._internal_token_env_var)
         install_uvicorn_token_log_filter(
             extra_tokens=[self._auth_token] if self._auth_token else (),
             env_vars=env_vars or ("MICROHARNESS_LAN_TOKEN", "OMNILLM_LAN_TOKEN"),
@@ -506,6 +575,11 @@ class LocalOnlyMiddleware:
             if sch and hn and port is not None:
                 parsed.add((sch, hn, port))
         return frozenset(parsed)
+
+    def _internal_token(self) -> str:
+        if not self._internal_token_env_var:
+            return ""
+        return os.environ.get(self._internal_token_env_var, "").strip()
 
     def _effective_token(self) -> str:
         if self._auth_token:
@@ -539,16 +613,7 @@ class LocalOnlyMiddleware:
 
     @staticmethod
     def _is_remote_client(scope: Scope) -> bool:
-        client = scope.get("client")
-        if not client or not isinstance(client, (tuple, list)):
-            return False
-        ip = str(client[0] or "").strip().lower()
-        if not ip:
-            return False
-        # TestClient uses 'testclient'; treat only explicit remote/non-loopback IPs as remote
-        if ip in ("testclient", "127.0.0.1", "::1", "localhost") or ip.startswith("127."):
-            return False
-        return True
+        return is_remote_scope(scope)
 
     @staticmethod
     async def _send_text(
@@ -803,6 +868,16 @@ class LocalOnlyMiddleware:
             )
             return
 
+        internal = self._internal_token()
+        if internal:
+            supplied_internal = headers.get(INTERNAL_TOKEN_HEADER, "")
+            if not hmac.compare_digest(supplied_internal.encode("utf-8"), internal.encode("utf-8")):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                await self._send_text(send, 401, "Solicitud rechazada: falta el token interno del servicio.")
+                return
+
         expected_token = self._effective_token()
         path = str(scope.get("path") or "/")
         is_https = str(scope.get("scheme") or "").lower() == "https"
@@ -854,7 +929,8 @@ class LocalOnlyMiddleware:
                 return
 
         if expected_token and self._is_remote_client(scope) and self._lan_restricted_prefixes:
-            if any(path.startswith(pref) for pref in self._lan_restricted_prefixes):
+            method = str(scope.get("method") or "").upper()
+            if any(_restricted(rule, method, path) for rule in self._lan_restricted_prefixes):
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                     return

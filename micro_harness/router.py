@@ -8,12 +8,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from micro_harness.browser import BROWSER_TOOL_SCHEMA
-from micro_harness.engine import AgentConfig, AgentHarness, EndpointInfo
+from micro_harness.engine import AgentConfig, AgentHarness, EndpointInfo, SessionBusy, audit_log_path_error
+from micro_harness.context_kernel import remote_router_error
+from micro_harness.local_only import is_remote_scope, workspace_within
 from micro_harness.mcp_client import MCPServerConfig
 from micro_harness.permissions import PermissionDecision
 from micro_harness.providers import (
@@ -48,6 +50,10 @@ class PromptUpdateBody(BaseModel):
 class CreateSessionBody(BaseModel):
     title: str = "Nueva sesión"
     workspace: str = ""
+
+
+class ChooseModelBody(BaseModel):
+    model: str = ""
 
 
 class RenameSessionBody(BaseModel):
@@ -118,12 +124,28 @@ def create_agent_router(
     """Create mountable FastAPI router for micro_harness."""
     router = APIRouter(tags=["micro-harness"])
 
+    def _check_remote_workspace(request: Request, workspace: Optional[str]) -> None:
+        """From another machine (the UI exposed on the LAN) only the configured workspace or a trusted one — chosen on
+        this machine — can be used: any other folder would let a LAN client read and write wherever it likes."""
+        raw = (workspace or "").strip()
+        if not raw or not is_remote_scope(request.scope):
+            return
+        cfg = harness.get_config()
+        roots = [cfg.workspace_dir, harness.default_workspace, *cfg.trusted_workspaces]
+        if not workspace_within(raw, roots):
+            raise HTTPException(
+                status_code=403,
+                detail="Desde otro equipo sólo se puede usar el workspace configurado o uno de confianza; las demás "
+                "carpetas se eligen en este equipo.",
+            )
+
     @router.get("/status")
     async def agent_status() -> dict[str, Any]:
         base_ep = endpoint_provider()
         ep = harness.resolve_endpoint(base_ep)
         cfg = harness.get_config()
-        servers = harness.mcp.list_servers()
+        harness.mcp.select_context_engine(cfg.ck_server_name, use_managed=not cfg.ck_confidential)
+        servers = harness.mcp.active_servers()
         ws_path = Path((cfg.workspace_dir or harness.default_workspace).strip()).expanduser()
         skills = harness.skills.list_skills(ws_path) if cfg.enable_skills else []
         bstate = harness.browser.get_state()
@@ -143,6 +165,8 @@ def create_agent_router(
             "provider_name": ep.provider_name,
             "api_format": ep.api_format,
             "standalone": base_ep.engine == "standalone",
+            # The Plataforma's Context Kernel engine (MICROHARNESS_CK_ENGINE_URL), when it replaces the configured one.
+            "ck_engine": harness.mcp.managed_engine_status(),
         }
 
     @router.get("/providers")
@@ -205,11 +229,20 @@ def create_agent_router(
 
     @router.put("/config")
     async def update_config(cfg: AgentConfig) -> AgentConfig:
+        # Over the API the audit log stays inside the workspace (the headless runner and tests may set any path).
+        audit_error = audit_log_path_error(cfg.strict_audit_log)
+        if audit_error:
+            raise HTTPException(status_code=400, detail=audit_error)
+        for url in cfg.omnillm_remote_routers:
+            router_error = remote_router_error(url)
+            if router_error:
+                raise HTTPException(status_code=400, detail=router_error)
         harness.save_config(cfg)
         return harness.get_config_masked()
 
     @router.get("/workspace/trust")
-    async def get_workspace_trust(workspace: Optional[str] = Query(default=None)) -> dict[str, Any]:
+    async def get_workspace_trust(request: Request, workspace: Optional[str] = Query(default=None)) -> dict[str, Any]:
+        _check_remote_workspace(request, workspace)
         return harness.get_workspace_trust(workspace)
 
     @router.post("/workspace/trust")
@@ -232,7 +265,8 @@ def create_agent_router(
         return [p.model_dump(mode="json") for p in harness.prompts.list_prompts()]
 
     @router.get("/prompts/rendered")
-    async def preview_rendered_prompt(workspace: Optional[str] = Query(default=None)) -> dict[str, Any]:
+    async def preview_rendered_prompt(request: Request, workspace: Optional[str] = Query(default=None)) -> dict[str, Any]:
+        _check_remote_workspace(request, workspace)
         rendered, tools, warnings = await harness.preview_system_prompt(workspace=workspace)
         return {
             "rendered": rendered,
@@ -278,6 +312,7 @@ def create_agent_router(
         core = CORE_TOOL_SCHEMAS if cfg.enable_core_tools else []
         skill_tools = [SKILL_TOOL_SCHEMA] if cfg.enable_skills else []
         browser_tools = [BROWSER_TOOL_SCHEMA] if cfg.enable_browser else []
+        harness.mcp.select_context_engine(cfg.ck_server_name, use_managed=not cfg.ck_confidential)
         mcp_schemas, discovered, warnings = await harness.mcp.discover_all_tools() if cfg.enable_mcp else ([], [], [])
         return {
             "core_tools": [
@@ -329,23 +364,26 @@ def create_agent_router(
         harness.permissions.clear_session_allows(session_id)
         return {"cleared": True}
 
-    def _resolve_ws(workspace: Optional[str]) -> Path:
+    def _resolve_ws(workspace: Optional[str], request: Optional[Request] = None) -> Path:
+        if request is not None:
+            _check_remote_workspace(request, workspace)
         cfg = harness.get_config()
         raw = (workspace or cfg.workspace_dir or harness.default_workspace).strip()
         return Path(raw).expanduser()
 
     @router.get("/skills")
-    async def list_skills(workspace: Optional[str] = Query(default=None)) -> list[dict[str, Any]]:
-        ws_path = _resolve_ws(workspace)
+    async def list_skills(request: Request, workspace: Optional[str] = Query(default=None)) -> list[dict[str, Any]]:
+        ws_path = _resolve_ws(workspace, request)
         return [s.model_dump(mode="json") for s in harness.skills.list_skills(ws_path)]
 
     @router.get("/skills/{name}")
     async def get_skill(
+        request: Request,
         name: str,
         workspace: Optional[str] = Query(default=None),
         scope: Optional[SkillScope] = Query(default=None),
     ) -> dict[str, Any]:
-        ws_path = _resolve_ws(workspace)
+        ws_path = _resolve_ws(workspace, request)
         try:
             entry = harness.skills.get_skill(name, workspace=ws_path, scope=scope)
         except ValueError as exc:
@@ -355,8 +393,8 @@ def create_agent_router(
         return entry.model_dump(mode="json")
 
     @router.put("/skills/{name}")
-    async def save_skill(name: str, body: SkillSaveBody) -> dict[str, Any]:
-        ws_path = _resolve_ws(body.workspace or None)
+    async def save_skill(request: Request, name: str, body: SkillSaveBody) -> dict[str, Any]:
+        ws_path = _resolve_ws(body.workspace or None, request)
         try:
             saved = harness.skills.save_skill(
                 name=name,
@@ -373,11 +411,12 @@ def create_agent_router(
 
     @router.delete("/skills/{name}")
     async def delete_skill(
+        request: Request,
         name: str,
         scope: SkillScope = Query(default="global"),
         workspace: str = Query(default=""),
     ) -> dict[str, bool]:
-        ws_path = _resolve_ws(workspace or None)
+        ws_path = _resolve_ws(workspace or None, request)
         try:
             deleted = harness.skills.delete_skill(name, scope=scope, workspace=ws_path)
             return {"deleted": deleted}
@@ -458,7 +497,8 @@ def create_agent_router(
         return [s.model_dump(mode="json") for s in harness.sessions.list_sessions()]
 
     @router.post("/sessions")
-    async def create_session(body: CreateSessionBody) -> dict[str, Any]:
+    async def create_session(request: Request, body: CreateSessionBody) -> dict[str, Any]:
+        _check_remote_workspace(request, body.workspace)
         cfg = harness.get_config()
         ws = body.workspace.strip() or cfg.workspace_dir or harness.default_workspace
         sess = harness.sessions.create_session(title=body.title, workspace=ws)
@@ -469,7 +509,8 @@ def create_agent_router(
         sess = harness.sessions.get_session(session_id)
         if sess is None:
             raise HTTPException(status_code=404, detail="Sesión no encontrada")
-        return sess.model_dump(mode="json")
+        # Whether a turn of it is running now (one at a time per session): a page reloaded mid-turn knows to wait.
+        return {**sess.model_dump(mode="json"), "running": harness.is_running(session_id)}
 
     @router.patch("/sessions/{session_id}")
     async def rename_session(session_id: str, body: RenameSessionBody) -> dict[str, Any]:
@@ -480,6 +521,27 @@ def create_agent_router(
         if sess is None:
             raise HTTPException(status_code=404, detail="Sesión no encontrada")
         return sess.model_dump(mode="json")
+
+    @router.get("/sessions/{session_id}/models")
+    async def session_models(session_id: str) -> dict[str, Any]:
+        try:
+            return await harness.session_models(session_id, endpoint_provider())
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.put("/sessions/{session_id}/model")
+    async def choose_session_model(session_id: str, body: ChooseModelBody) -> dict[str, Any]:
+        # An NDA chat only takes a private model (the agent's default is checked when a turn starts).
+        refusal = await harness.check_session_model(session_id, endpoint_provider(), body.model) if body.model.strip() else ""
+        if refusal.startswith("[confidencial]"):
+            raise HTTPException(status_code=403, detail=refusal)
+        try:
+            sess = harness.sessions.set_chosen_model(session_id, body.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Sesión no encontrada")
+        return {"id": sess.id, "chosen_model": sess.chosen_model}
 
     @router.delete("/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, bool]:
@@ -494,13 +556,17 @@ def create_agent_router(
         try:
             sess = await harness.compact_session(session_id, endpoint_provider())
             return sess.model_dump(mode="json")
+        except SessionBusy as exc:
+            # A turn (or another compaction) holds the conversation: nothing changed, try again later.
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/sessions/{session_id}/run")
-    async def run_agent_turn(session_id: str, body: RunTurnBody):
+    async def run_agent_turn(request: Request, session_id: str, body: RunTurnBody):
+        _check_remote_workspace(request, body.workspace)
         if not body.message.strip() and not body.images:
             raise HTTPException(status_code=400, detail="Mensaje vacío")
         if harness.sessions.get_session(session_id) is None:

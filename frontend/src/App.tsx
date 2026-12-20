@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from './api'
+import { ContextKernelPage } from './ck/ContextKernelPage'
 import { UpdateBanner } from './components/UpdateBanner'
 import { AgentPage } from './pages/AgentPage'
 import { ServerState } from './types'
@@ -18,11 +19,52 @@ const STANDALONE_SERVER_STATE: ServerState = {
   config: null,
 }
 
+type View = 'agent' | 'ck'
+
+function ViewSwitch({ view, onChange }: { view: View; onChange: (v: View) => void }) {
+  return (
+    <div className="chip-row" role="tablist" aria-label="Vista">
+      {(
+        [
+          ['agent', 'Agente'],
+          ['ck', 'Context Kernel'],
+        ] as Array<[View, string]>
+      ).map(([id, label]) => (
+        <button key={id} type="button" role="tab" aria-selected={view === id} className={`btn btn-sm${view === id ? ' btn-primary' : ''}`} onClick={() => onChange(id)}>
+          {label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+const PARAMS = new URLSearchParams(window.location.search)
+/** Inside the Plataforma shell (`?embedded=1&host=plataforma`): the shell's navigation chooses the view. */
+const HOSTED = PARAMS.get('host') === 'plataforma'
+
+function initialView(): View {
+  return PARAMS.get('view') === 'ck' ? 'ck' : 'agent'
+}
+
 export function App() {
-  const embedded = new URLSearchParams(window.location.search).get('embedded') === '1'
+  const embedded = PARAMS.get('embedded') === '1'
   const [appVersion, setAppVersion] = useState('')
   const [lanTokenEnabled, setLanTokenEnabled] = useState(false)
   const [serverState, setServerState] = useState<ServerState>(STANDALONE_SERVER_STATE)
+  const [view, setView] = useState<View>(initialView)
+  const [openSession, setOpenSession] = useState<{ id: string; nonce: number } | null>(null)
+  const [newProject, setNewProject] = useState<{ path: string; nonce: number } | null>(null)
+  const createProject = (path: string) => {
+    setNewProject({ path, nonce: Date.now() })
+    setView('ck')
+  }
+
+  // «Nuevo chat del agente» on a Context Kernel project: a MicroHarness session on its repository.
+  const openAgentChat = async (workspace: string, title: string) => {
+    const created = await api.agentCreateSession(title, workspace)
+    setOpenSession({ id: created.id, nonce: Date.now() })
+    setView('agent')
+  }
 
   useEffect(() => {
     if (embedded) return
@@ -47,14 +89,24 @@ export function App() {
     if (!embedded) return
     const onMessage = (ev: MessageEvent) => {
       if (ev.origin !== window.location.origin) return
-      const payload = ev.data as { type?: string; status?: ServerState['status'] } | null
+      const payload = ev.data as { type?: string; status?: ServerState['status']; view?: string } | null
       if (payload?.type === 'omnillm:server-status' && payload.status) {
         setServerState((prev) => ({ ...prev, status: payload.status as ServerState['status'] }))
+      }
+      if (payload?.type === 'plataforma:set-view' && (payload.view === 'agent' || payload.view === 'ck')) {
+        setView(payload.view)
       }
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
   }, [embedded])
+
+  // The shell highlights the right section when the view changes from inside (e.g. «Nuevo chat del agente»).
+  useEffect(() => {
+    if (embedded && window.parent !== window) {
+      window.parent.postMessage({ type: 'plataforma:view', view }, window.location.origin)
+    }
+  }, [embedded, view])
 
   if (embedded) {
     return (
@@ -67,12 +119,26 @@ export function App() {
           background: 'var(--bg-0)',
         }}
       >
-        <AgentPage
-          serverState={serverState}
-          standalone={false}
-          embedded
-          updateBase="/api/updates/microharness"
-        />
+        {HOSTED ? null : (
+          <div style={{ marginBottom: 10 }}>
+            <ViewSwitch view={view} onChange={setView} />
+          </div>
+        )}
+        <div style={{ display: view === 'agent' ? 'block' : 'none', height: HOSTED ? '100%' : 'calc(100% - 42px)' }}>
+          <AgentPage
+            serverState={serverState}
+            standalone={false}
+            embedded
+            updateBase={HOSTED ? '/api/updates' : '/api/updates/microharness'}
+            openSessionRequest={openSession}
+            onCreateProject={createProject}
+          />
+        </div>
+        {view === 'ck' ? (
+          <div style={{ height: HOSTED ? '100%' : 'calc(100% - 42px)', overflowY: 'auto' }}>
+            <ContextKernelPage onOpenAgentChat={openAgentChat} newProjectRequest={newProject} />
+          </div>
+        ) : null}
       </div>
     )
   }
@@ -89,6 +155,7 @@ export function App() {
             </span>
           </div>
           <div className="topbar-right">
+            <ViewSwitch view={view} onChange={setView} />
             <span className="chip mono">Standalone{appVersion ? ` · v${appVersion}` : ''}</span>
           </div>
         </header>
@@ -108,7 +175,11 @@ export function App() {
           </div>
         )}
         <main className="content-scroll">
-          <AgentPage serverState={STANDALONE_SERVER_STATE} standalone />
+          <div style={{ display: view === 'agent' ? 'block' : 'none' }}>
+            <AgentPage serverState={STANDALONE_SERVER_STATE} standalone openSessionRequest={openSession}
+            onCreateProject={createProject} />
+          </div>
+          {view === 'ck' ? <ContextKernelPage onOpenAgentChat={openAgentChat} newProjectRequest={newProject} /> : null}
         </main>
       </div>
     </div>

@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from micro_harness.ck_hub import create_context_kernel_router
 from micro_harness.engine import AgentHarness, EndpointInfo
 from micro_harness.local_only import (
     MICROHARNESS_LAN_TOKEN_COOKIE,
@@ -59,6 +60,19 @@ def resolve_frontend_dist() -> Path:
     return Path(__file__).resolve().parents[1] / "frontend" / "dist"
 
 
+# Routes only this machine may use when the UI is exposed on the LAN (with MICROHARNESS_LAN_TOKEN): they start MCP
+# servers, browse the disk, or set commands, paths and URLs (`PUT /api/agent/config`: strict_checks, ck_repo_dir,
+# ck_hub_url, strict_audit_log, provider URLs; trusting a workspace loads its instructions and skills).
+# A `METHOD /prefix` entry restricts only that method: the LAN UI can still read the settings.
+LAN_RESTRICTED_PREFIXES: tuple[str, ...] = (
+    "/api/agent/mcp",
+    "/api/fs/browse",
+    "/api/ck/specs-draft",
+    "PUT /api/agent/config",
+    "POST /api/agent/workspace/trust",
+)
+
+
 def build_standalone_app(
     agent_dir: Path,
     workspace: Path,
@@ -86,12 +100,15 @@ def build_standalone_app(
         project_root=Path(__file__).resolve().parents[1],
     )
 
+    ck_router, ck_hub = create_context_kernel_router(harness, lambda: ep)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         updater.startup_check_and_maybe_update()
         try:
             yield
         finally:
+            ck_hub.stop()
             await harness.close()
             await updater.stop()
 
@@ -105,8 +122,10 @@ def build_standalone_app(
         allowed_origins=list(allowed_origins),
         origins_env_var="MICROHARNESS_ALLOWED_ORIGINS",
         auth_token_env_var="MICROHARNESS_LAN_TOKEN",
-        lan_restricted_prefixes=("/api/agent/mcp", "/api/fs/browse"),
+        lan_restricted_prefixes=LAN_RESTRICTED_PREFIXES,
         cookie_name=MICROHARNESS_LAN_TOKEN_COOKIE,
+        # Set by a host that supervises MicroHarness (the Plataforma): only it may call this service.
+        internal_token_env_var="MICROHARNESS_INTERNAL_TOKEN",
     )
 
     @app.get("/api/app/mode")
@@ -209,6 +228,7 @@ def build_standalone_app(
         return await asyncio.to_thread(_browse)
 
     app.include_router(create_agent_router(harness, lambda: ep), prefix="/api/agent")
+    app.include_router(ck_router, prefix="/api/ck")
     app.include_router(create_updates_router(updater), prefix="/api/updates")
     app.state.harness = harness
     app.state.updater = updater
@@ -232,7 +252,9 @@ def build_standalone_app(
                 return FileResponse(candidate)
             index_file = dist_root / "index.html"
             if index_file.exists():
-                return FileResponse(index_file)
+                # Always revalidated: a cached index.html keeps loading the previous build's bundle after an update
+                # (the bundles under /assets carry a content hash, so those can stay cached).
+                return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
             raise HTTPException(status_code=404, detail="Frontend no compilado")
 
     return app
@@ -359,6 +381,11 @@ def ensure_lan_token_for_host(host: str) -> str:
 
 
 def main() -> None:
+    if "--headless" in sys.argv[1:]:
+        # One turn without UI, JSON lines on stdout (micro_harness/headless.py; `--headless --help` lists its options).
+        from micro_harness.headless import main as headless_main
+
+        sys.exit(headless_main(sys.argv[1:]))
     parser = argparse.ArgumentParser(description="MicroHarness — Standalone Agentic Harness")
     parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1", help="OpenAI-compatible /v1 endpoint")
     parser.add_argument("--model", default="default", help="Model ID")
@@ -366,6 +393,7 @@ def main() -> None:
     parser.add_argument("--workspace", default=".", help="Working directory")
     parser.add_argument("--agent-dir", default="", help="Directory for prompts, MCP config & JSONL sessions")
     parser.add_argument("--serve", action="store_true", help="Run standalone FastAPI + Web UI server instead of CLI")
+    parser.add_argument("--headless", action="store_true", help="One turn without UI, JSON lines on stdout (see --headless --help)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--no-tls", action="store_true", help="Disable auto-TLS when binding beyond loopback")
