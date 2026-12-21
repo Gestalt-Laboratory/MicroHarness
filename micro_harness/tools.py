@@ -14,6 +14,8 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
+from micro_harness.command_env import command_environ
+
 MAX_READ_CHARS = 36000
 MAX_BASH_CHARS = 24000
 MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
@@ -339,6 +341,7 @@ def _run_bash_sync(workspace: Path, command: str, timeout: int) -> tuple[bool, s
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
+        "env": command_environ(),  # without MicroHarness's keys and tokens (PLAT-002)
     }
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)

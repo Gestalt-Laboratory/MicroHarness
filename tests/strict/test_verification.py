@@ -85,13 +85,13 @@ async def test_a_timed_out_check_launched_through_a_shell_is_killed_with_its_who
 ):
     started = tmp_path / 'ck-orphan-started.txt'
     marker = tmp_path / 'ck-orphan-alive.txt'
-    monkeypatch.setenv('CK_STARTED', str(started))
-    monkeypatch.setenv('CK_MARKER', str(marker))
+    monkeypatch.setenv('PRUEBA_STARTED', str(started))
+    monkeypatch.setenv('PRUEBA_MARKER', str(marker))
     # The grandchild proves it started, then would write the marker 4 s later if it survived. The timeout leaves
     # time for the cmd.exe -> python -> python chain to start (venv launchers and antivirus scans are slow).
     grandchild = (
-        "import os,time;open(os.environ['CK_STARTED'],'w').write('1');time.sleep(4);"
-        "open(os.environ['CK_MARKER'],'w').write('alive')"
+        "import os,time;open(os.environ['PRUEBA_STARTED'],'w').write('1');time.sleep(4);"
+        "open(os.environ['PRUEBA_MARKER'],'w').write('alive')"
     )
     child = tmp_path / 'child.py'
     child.write_text(

@@ -217,3 +217,54 @@ async def test_the_hub_is_started_when_nothing_answers(tmp_path: Path):
     state["up"] = False
     assert not await missing.ensure()
     assert "CK_REPO_DIR" in missing.last_error
+
+
+@pytest.mark.anyio
+async def test_the_hub_it_starts_gets_a_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """CK-006: the hub always wants a token; the one MicroHarness starts gets one it makes up and sends."""
+    monkeypatch.delenv("CK_HUB_TOKEN", raising=False)
+    (tmp_path / "hub").mkdir()
+    state: dict[str, Any] = {"token": None}
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if state["token"] is None:
+            raise httpx.ConnectError("down")
+        seen.append(request.headers.get("authorization", ""))
+        if request.headers.get("authorization") != f"Bearer {state['token']}":
+            return httpx.Response(401, json={"error": "token"})
+        return httpx.Response(200, json={"items": []})
+
+    class Child:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    def popen(cmd, **kwargs):
+        state["token"] = kwargs["env"]["CK_HUB_TOKEN"]
+        return Child()
+
+    hub = HubService("http://127.0.0.1:8765", str(tmp_path), transport=httpx.MockTransport(handler), popen=popen,
+                     timeout_s=5)
+    assert await hub.ensure()
+    assert state["token"] and len(state["token"]) >= 40 and seen[-1] == f"Bearer {state['token']}"
+
+
+@pytest.mark.anyio
+async def test_a_running_hub_without_our_token_is_read_from_its_file(tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("CK_HUB_TOKEN", raising=False)
+    monkeypatch.delenv("CK_HUB_DB_PATH", raising=False)
+    fichero = tmp_path / "hub" / ".context-kernel" / "hub.token"
+    fichero.parent.mkdir(parents=True)
+    fichero.write_text("del-fichero\n", encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ok = request.headers.get("authorization") == "Bearer del-fichero"
+        return httpx.Response(200 if ok else 401, json={"items": []})
+
+    hub = HubService("http://127.0.0.1:8765", str(tmp_path), autostart=False, transport=httpx.MockTransport(handler))
+    assert await hub.ensure() and hub.token == "del-fichero"
+    remote = HubService("http://10.0.0.5:8765", str(tmp_path), autostart=False, transport=httpx.MockTransport(handler))
+    assert not await remote.healthy()  # a remote hub's token is never taken from this machine's files

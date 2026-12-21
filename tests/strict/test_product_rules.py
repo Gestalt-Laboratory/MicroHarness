@@ -242,14 +242,14 @@ def test_the_network_settings_reach_the_checks_without_credentials(monkeypatch) 
 LEAK_CHECK = VerificationCheck(
     name="sin-secretos",
     command=sys.executable,
-    args=["-c", "import os, sys; sys.exit(3 if 'MH_PRUEBA_SECRETO' in os.environ else 0)"],
+    args=["-c", "import os, sys; sys.exit(3 if 'MH_PRUEBA_VARIABLE' in os.environ else 0)"],
 )
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(("check_env", "passes"), [("minimal", True), ("inherit", False)])
 async def test_the_checks_run_with_the_configured_environment(tmp_path: Path, monkeypatch, check_env: str, passes: bool) -> None:
-    monkeypatch.setenv("MH_PRUEBA_SECRETO", "no-debe-llegar")
+    monkeypatch.setenv("MH_PRUEBA_VARIABLE", "sin-lista-blanca")
     ws = workspace(tmp_path)
     h = no_engine(tmp_path, turn_mode="cambio", checks=[LEAK_CHECK], check_env=check_env)
     await h.begin_turn(SID, str(ws), "añade el total", None)

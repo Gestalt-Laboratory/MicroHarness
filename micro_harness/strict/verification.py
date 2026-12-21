@@ -22,6 +22,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Optional
 
+from micro_harness.command_env import command_environ
+
 DEFAULT_CHECK_TIMEOUT_MS = 300_000
 OUTPUT_TAIL_CHARS = 4_000
 
@@ -220,8 +222,9 @@ async def run_check(
         'stdout': subprocess.PIPE,
         'stderr': subprocess.PIPE,
     }
-    if env is not None:
-        common['env'] = dict(env)
+    # An explicit environment (``minimal_check_env``, a product's wrapper) as given; the inherited one without
+    # MicroHarness's keys and tokens (PLAT-002).
+    common['env'] = dict(env) if env is not None else command_environ()
     if _IS_WINDOWS:
         common['creationflags'] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     else:

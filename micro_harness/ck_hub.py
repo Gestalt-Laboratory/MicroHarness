@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -246,12 +247,39 @@ class HubService:
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else None
         return httpx.AsyncClient(base_url=self.hub_url, timeout=timeout, transport=self.transport, headers=headers)
 
+    def token_files(self) -> list[Path]:
+        """Where a hub started without `CK_HUB_TOKEN` leaves the one it made up (`hub.token`, next to `hub.db`)."""
+        files = []
+        db = (os.environ.get("CK_HUB_DB_PATH") or "").strip()
+        if db:
+            files.append(Path(db).expanduser().parent / "hub.token")
+        if self.repo_dir:
+            files.append(Path(self.repo_dir) / "hub" / ".context-kernel" / "hub.token")
+        return files
+
+    def _token_from_file(self) -> str:
+        for path in self.token_files():
+            try:
+                token = path.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if token:
+                return token
+        return ""
+
     async def healthy(self) -> bool:
         try:
             async with self.client(timeout=2.0) as c:
-                return (await c.get("/api/projects")).status_code < 400
+                status = (await c.get("/api/projects")).status_code
         except Exception:
             return False
+        if status == 401 and is_loopback_host(urlsplit(self.hub_url).hostname or ""):
+            # A hub started by someone else on this machine without a token we were given: its `hub.token`.
+            token = self._token_from_file()
+            if token and token != self.token:
+                self.token = token
+                return await self.healthy()
+        return status < 400
 
     async def ensure(self) -> bool:
         """True once the hub answers (starting it if needed); False when it can't be reached."""
@@ -276,6 +304,10 @@ class HubService:
                         "stderr": subprocess.DEVNULL,
                         "env": hub_service_env(),
                     }
+                    # The hub always wants a token (CK-006): the one we were given, or one we pick for the hub we start.
+                    if not self.token:
+                        self.token = secrets.token_urlsafe(32)
+                    kwargs["env"] = {**kwargs["env"], "CK_HUB_TOKEN": self.token}
                     if sys.platform == "win32":
                         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                     else:
