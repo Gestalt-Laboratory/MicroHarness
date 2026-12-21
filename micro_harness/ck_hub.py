@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+import urllib.parse
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Optional
 from urllib.parse import urlsplit
@@ -28,7 +29,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
 from micro_harness.context_kernel import is_verified_confidential_session
-from micro_harness.local_only import is_loopback_host, parse_host_port, platform_role_restricted
+from micro_harness.local_only import is_loopback_host, parse_host_port, platform_projects, platform_role_restricted
 from micro_harness.strict.chat_selections import chat_specs_file, read_chat_selections
 from micro_harness.strict.kag import chat_projects_file
 
@@ -116,6 +117,34 @@ def is_allowed(method: str, path: str, *, local: bool = False) -> bool:
 
 def is_local_only(method: str, path: str) -> bool:
     return any(m == method and p.match(path) for m, p in LOCAL_ONLY)
+
+
+NOT_YOURS_ERROR = ("Ese proyecto no está entre los tuyos: un administrador lo publica en tu clave del router "
+                   "(«Usuarios y claves»).")
+_PROJECT_PATH = re.compile(r"^/api/projects/([^/]+)")
+
+
+def project_refused(request: Request, pathname: str) -> str | None:
+    """Why a hub route is refused to someone the Plataforma restricts to some projects (None: allowed). The global
+    chat routes list every project's chats, so they are only for whoever sees them all."""
+    allowed = platform_projects(request.scope)
+    if allowed is None:
+        return None
+    match = _PROJECT_PATH.match(pathname)
+    if match and urllib.parse.unquote(match.group(1)) not in allowed:
+        return NOT_YOURS_ERROR
+    if pathname == "/api/sessions" or pathname.startswith("/api/sessions/"):
+        return "Los chats se ven desde cada uno de tus proyectos."
+    return None
+
+
+def only_allowed_projects(request: Request, payload: Any) -> Any:
+    """`GET /api/projects` with only the projects that request may see."""
+    allowed = platform_projects(request.scope)
+    if allowed is None or not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        return payload
+    items = [p for p in payload["items"] if isinstance(p, dict) and p.get("project_id") in allowed]
+    return {**payload, "items": items, **({"count": len(items)} if "count" in payload else {})}
 
 
 def is_local_request(request: Request) -> bool:
@@ -568,10 +597,14 @@ def create_ck_hub_router(
         )
 
     @router.get("/chat-projects/{session_id}")
-    async def get_chat_projects(session_id: str) -> JSONResponse:
+    async def get_chat_projects(session_id: str, request: Request) -> JSONResponse:
         if not SESSION_ID.match(session_id):
             return _json(400, {"error": "Id de chat no válido"})
-        return _json(200, {"session_id": session_id, "projects": selection_of(projects_file(), session_id)})
+        projects = selection_of(projects_file(), session_id)
+        allowed = platform_projects(request.scope)
+        if allowed is not None:
+            projects = [p for p in projects if p in allowed]
+        return _json(200, {"session_id": session_id, "projects": projects})
 
     @router.put("/chat-projects/{session_id}")
     async def put_chat_projects(session_id: str, request: Request) -> JSONResponse:
@@ -582,6 +615,11 @@ def create_ck_hub_router(
         if not isinstance(requested, list):
             return _json(400, {"error": "`projects` debe ser una lista de ids de proyecto"})
         projects = _unique(requested, PROJECT_ID)
+        allowed = platform_projects(request.scope)
+        if allowed is not None:  # only the projects their router key publishes
+            not_yours = [p for p in projects if p not in allowed]
+            if not_yours:
+                return _json(403, {"error": NOT_YOURS_ERROR, "projects": not_yours})
         refused: list[str] = []
         # Only projects the hub knows (best effort: with the hub down, the ids are kept as given and the engine still
         # refuses a confidential project to a session that isn't confidential).
@@ -678,6 +716,9 @@ def create_ck_hub_router(
             if is_local_only(method, pathname):
                 return _json(403, {"error": LOCAL_ONLY_ERROR})
             return _json(403, {"error": f"Ruta del hub no permitida: {method} {pathname}"})
+        refused = project_refused(request, pathname)
+        if refused is not None:
+            return _json(403, {"error": refused})
         await hub.ensure()
         body = None
         if method != "GET":
@@ -695,8 +736,15 @@ def create_ck_hub_router(
         except Exception as exc:
             why = f" ({hub.last_error})" if hub.last_error else ""
             return _json(502, {"error": f"No se pudo contactar con el servicio del hub en {hub.hub_url}{why}: {exc}."})
+        content = res.content
+        if method == "GET" and pathname == "/api/projects" and res.status_code == 200 and platform_projects(
+                request.scope) is not None:
+            try:
+                content = json.dumps(only_allowed_projects(request, res.json()), ensure_ascii=False).encode("utf-8")
+            except ValueError:
+                content = b'{"items": []}'
         return Response(
-            content=res.content,
+            content=content,
             status_code=res.status_code,
             media_type="application/json",
             headers={"cache-control": "no-store"},

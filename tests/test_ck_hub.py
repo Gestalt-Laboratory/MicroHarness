@@ -268,3 +268,36 @@ async def test_a_running_hub_without_our_token_is_read_from_its_file(tmp_path: P
     assert await hub.ensure() and hub.token == "del-fichero"
     remote = HubService("http://10.0.0.5:8765", str(tmp_path), autostart=False, transport=httpx.MockTransport(handler))
     assert not await remote.healthy()  # a remote hub's token is never taken from this machine's files
+
+
+def _as_platform_user(app: Any, role: str, projects: str) -> Any:
+    """What `local_only`'s middleware leaves in the request for a request through the Plataforma's gateway."""
+    from micro_harness.local_only import PLATFORM_PROJECTS_SCOPE_KEY, PLATFORM_ROLE_SCOPE_KEY
+
+    async def wrapped(scope, receive, send):
+        if scope["type"] == "http":
+            scope[PLATFORM_ROLE_SCOPE_KEY] = role
+            scope[PLATFORM_PROJECTS_SCOPE_KEY] = projects
+        await app(scope, receive, send)
+
+    return wrapped
+
+
+@pytest.mark.parametrize("projects, visible", [("pagos", {"pagos"}), ("", set()), ("*", None)])
+def test_a_platform_user_sees_only_the_projects_of_their_router_key(tmp_path: Path, projects: str, visible):
+    client, seen, _ = make_client(tmp_path)
+    every = {p["project_id"] for p in PROJECTS}
+    restricted = TestClient(_as_platform_user(client.app, "desarrollador", projects), base_url="http://127.0.0.1")
+    listed = {p["project_id"] for p in restricted.get("/api/ck/hub/api/projects").json()["items"]}
+    assert listed == (every if visible is None else visible)
+    other = next(iter(every - {"pagos"}), None)
+    if other and visible is not None:
+        before = len(seen)
+        r = restricted.get(f"/api/ck/hub/api/projects/{other}/status")
+        assert r.status_code == 403 and "tuyos" in r.json()["error"] and len(seen) == before  # never reaches the hub
+        assert restricted.put("/api/ck/chat-projects/s1", json={"projects": [other]}).status_code == 403
+    if visible is not None:
+        assert restricted.get("/api/ck/hub/api/sessions").status_code == 403
+    # An administrator (or no gateway) sees them all.
+    admin = TestClient(_as_platform_user(client.app, "administrador", ""), base_url="http://127.0.0.1")
+    assert {p["project_id"] for p in admin.get("/api/ck/hub/api/projects").json()["items"]} == every

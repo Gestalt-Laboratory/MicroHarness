@@ -113,6 +113,19 @@ def is_loopback_host(host: str) -> bool:
 PLATFORM_ROLE_HEADER = "x-plataforma-rol"
 PLATFORM_ROLE_SCOPE_KEY = "plataforma_rol"
 PLATFORM_ADMIN_ROLE = "administrador"
+#: The Context Kernel projects that person may see (`*`, ids separated by commas, or empty = none): the ones their
+#: router key publishes. Only read with a non-administrator role, so it too can only take rights away.
+PLATFORM_PROJECTS_HEADER = "x-plataforma-proyectos"
+PLATFORM_PROJECTS_SCOPE_KEY = "plataforma_proyectos"
+
+
+def platform_projects(scope: Any) -> set[str] | None:
+    """The projects a request through the Plataforma may see; None = no restriction (an administrator, or no gateway)."""
+    if not platform_role_restricted(scope):
+        return None
+    raw = scope.get(PLATFORM_PROJECTS_SCOPE_KEY) if hasattr(scope, "get") else None
+    values = {p.strip() for p in str(raw or "").split(",") if p.strip()}
+    return None if "*" in values else values
 
 
 def platform_role_restricted(scope: Any) -> bool:
@@ -902,8 +915,10 @@ class LocalOnlyMiddleware:
         role = headers.get(PLATFORM_ROLE_HEADER, "").strip().lower()
         if role:
             scope[PLATFORM_ROLE_SCOPE_KEY] = role
+            scope[PLATFORM_PROJECTS_SCOPE_KEY] = headers.get(PLATFORM_PROJECTS_HEADER, "")
         else:
             scope.pop(PLATFORM_ROLE_SCOPE_KEY, None)
+            scope.pop(PLATFORM_PROJECTS_SCOPE_KEY, None)
 
         expected_token = self._effective_token()
         path = str(scope.get("path") or "/")
