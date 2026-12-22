@@ -115,9 +115,32 @@ def _effective_provider_url(pid: str, base_url: str) -> str:
     return _normalize_url(pinfo.default_base_url if pinfo else "")
 
 
-def _provider_secret_key(pid: str, url: str) -> str:
+def _provider_secret_key(pid: str, url: str, scope: str = "") -> str:
+    """Name of a provider's key in the credential store: by provider and URL and, with *scope*, by agent folder
+    (`_secret_scope`). The OS credential store is shared by every agent folder of the user (the Plataforma's agent and
+    its Asesor are two), so without the scope they overwrote each other's key. The name without scope is the one used
+    before: it is read, to bring a key over (`AgentHarness._read_provider_secret`), and never deleted; it is only
+    written once, for a key from before keys were bound to a URL (`AgentHarness._take_unbound_secret`)."""
     norm_url = _normalize_url(url)
-    return f"provider:{pid}:{hashlib.sha256(norm_url.encode('utf-8')).hexdigest()[:16]}"
+    name = f"provider:{pid}:{hashlib.sha256(norm_url.encode('utf-8')).hexdigest()[:16]}"
+    return f"{name}:{scope}" if scope else name
+
+
+def _secret_scope(agent_dir: Path) -> str:
+    """The scope of an agent folder's provider keys: the first 12 hex digits of the SHA-256 of its resolved path."""
+    # `surrogatepass`: a path with bytes that aren't UTF-8 still has a scope (the same one as UTF-8 for any other).
+    return hashlib.sha256(str(Path(agent_dir).resolve()).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+
+def _is_secret_scope(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 12 and all(c in "0123456789abcdef" for c in value)
+
+
+# Where this agent folder keeps each provider key: `{name without scope: scope}` (`_provider_secret_key`), or `null`
+# once the folder deleted that key. Names only, never a key. It goes with the folder, so a copied or moved folder
+# (another path, so another scope) still finds the keys saved at its old path, and a key deleted here does not come back
+# from the unscoped entry, which other agent folders share and is never deleted.
+PROVIDER_KEY_SCOPES = ".provider-key-scopes.json"
 
 
 class SessionBusy(RuntimeError):
@@ -283,6 +306,8 @@ class AgentHarness:
         self.default_workspace = str(default_workspace or Path.cwd())
         self._lock = threading.Lock()
         self._secrets = SecretStore(service_name="micro_harness", fallback_file=self.agent_dir / ".secrets.json")
+        # This agent folder's provider keys have their own entries in the credential store (`_provider_secret_key`).
+        self._secret_scope = _secret_scope(self.agent_dir)
         self.prompts = PromptStore(self.agent_dir, defaults=prompt_defaults)
         self.skills = SkillStore(self.agent_dir)
         self.mcp = MCPManager(self.agent_dir, secrets=self._secrets)
@@ -702,6 +727,82 @@ class AgentHarness:
         await self.browser.close()
         self.mcp.close()
 
+    def _provider_secret_name(self, pid: str, url: str) -> str:
+        """This agent folder's entry for the key of provider *pid* at *url*."""
+        return _provider_secret_key(pid, url, self._secret_scope)
+
+    def _read_provider_secret(self, pid: str, url: str) -> str:
+        """The key of provider *pid* at *url*, where this folder recorded it (`PROVIDER_KEY_SCOPES`): its own entry or,
+        if the folder was copied or moved since it saved the key, the entry at its old path. A folder that never had
+        that key reads the unscoped entry used before. A key found elsewhere is copied to this folder's entry and kept
+        where it was (the folder it was copied from, or another agent folder, may still use it). Nothing once this
+        folder deleted it."""
+        own = self._provider_secret_name(pid, url)
+        unscoped = _provider_secret_key(pid, url)
+        recorded = self._provider_key_scopes().get(unscoped, "")  # "": nothing recorded; None: deleted here
+        names = [own]
+        if recorded and recorded != self._secret_scope:
+            names.insert(0, _provider_secret_key(pid, url, recorded))
+        elif recorded == "":
+            names.append(unscoped)
+        for name in names:
+            value = self._secrets.get_secret(name)
+            if not value:
+                continue
+            if name != own:
+                self._write_provider_secret(pid, url, value)
+            elif recorded != self._secret_scope:
+                self._record_provider_key_scope(pid, url, self._secret_scope)
+            return value
+        return ""
+
+    def _write_provider_secret(self, pid: str, url: str, value: str) -> None:
+        """Save *value* as this folder's key of provider *pid* at *url*."""
+        self._secrets.set_secret(self._provider_secret_name(pid, url), value)
+        self._record_provider_key_scope(pid, url, self._secret_scope)
+
+    def _delete_provider_secret(self, pid: str, url: str) -> None:
+        """Delete this folder's key of provider *pid* at *url*. The unscoped entry, and the one of the folder this one
+        was copied from, stay for those folders, but no longer count for this one."""
+        self._secrets.delete_secret(self._provider_secret_name(pid, url))
+        self._record_provider_key_scope(pid, url, None)
+
+    def _take_unbound_secret(self, pid: str, url: str) -> str:
+        """The key of provider *pid* from before keys were bound to a URL (`provider:<id>`), if there is one. It goes to
+        this folder's entry for *url* and, if that is empty, to the unscoped one, where the other agent folders find it
+        (as before scopes); then it is deleted, so it can never be bound to another URL."""
+        unbound = f"provider:{pid}"
+        value = self._secrets.get_secret(unbound)
+        if value:
+            self._write_provider_secret(pid, url, value)
+            unscoped = _provider_secret_key(pid, url)
+            if not self._secrets.get_secret(unscoped):
+                self._secrets.set_secret(unscoped, value)
+            self._secrets.delete_secret(unbound)
+        return value
+
+    def _provider_key_scopes(self) -> dict[str, str | None]:
+        try:
+            data = json.loads((self.agent_dir / PROVIDER_KEY_SCOPES).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(name): scope for name, scope in data.items() if scope is None or _is_secret_scope(scope)}
+
+    def _record_provider_key_scope(self, pid: str, url: str, scope: str | None) -> None:
+        unscoped = _provider_secret_key(pid, url)
+        scopes = self._provider_key_scopes()
+        if unscoped in scopes and scopes[unscoped] == scope:
+            return
+        scopes[unscoped] = scope
+        try:
+            write_private_text(
+                self.agent_dir / PROVIDER_KEY_SCOPES, json.dumps(scopes, indent=2, sort_keys=True) + "\n"
+            )
+        except OSError:
+            log.warning("Could not record where a provider key is kept in %s", PROVIDER_KEY_SCOPES, exc_info=True)
+
     def _load_config(self) -> AgentConfig:
         if self.config_file.exists():
             try:
@@ -711,36 +812,21 @@ class AgentHarness:
                 if not cfg.workspace_dir:
                     cfg.workspace_dir = self.default_workspace
                 override_url = _normalize_url(cfg.base_url_override)
-                override_key_name = _provider_secret_key("__override__", override_url)
                 if cfg.api_key_override and not is_masked_or_empty(cfg.api_key_override):
-                    self._secrets.set_secret(override_key_name, cfg.api_key_override.strip())
+                    self._write_provider_secret("__override__", override_url, cfg.api_key_override.strip())
                     self._secrets.delete_secret("provider:__override__")
                     migrated = True
-                secret_override = self._secrets.get_secret(override_key_name)
-                if not secret_override:
-                    legacy_override = self._secrets.get_secret("provider:__override__")
-                    if legacy_override:
-                        self._secrets.set_secret(override_key_name, legacy_override)
-                        self._secrets.delete_secret("provider:__override__")
-                        secret_override = legacy_override
-                cfg.api_key_override = secret_override
+                cfg.api_key_override = self._read_provider_secret(
+                    "__override__", override_url
+                ) or self._take_unbound_secret("__override__", override_url)
 
                 for pid, ucfg in cfg.provider_configs.items():
                     eff_url = _effective_provider_url(pid, ucfg.base_url)
-                    key_name = _provider_secret_key(pid, eff_url)
-                    legacy_key = f"provider:{pid}"
                     if ucfg.api_key and not is_masked_or_empty(ucfg.api_key):
-                        self._secrets.set_secret(key_name, ucfg.api_key.strip())
-                        self._secrets.delete_secret(legacy_key)
+                        self._write_provider_secret(pid, eff_url, ucfg.api_key.strip())
+                        self._secrets.delete_secret(f"provider:{pid}")
                         migrated = True
-                    secret_val = self._secrets.get_secret(key_name)
-                    if not secret_val:
-                        legacy_val = self._secrets.get_secret(legacy_key)
-                        if legacy_val:
-                            self._secrets.set_secret(key_name, legacy_val)
-                            self._secrets.delete_secret(legacy_key)
-                            secret_val = legacy_val
-                    ucfg.api_key = secret_val
+                    ucfg.api_key = self._read_provider_secret(pid, eff_url) or self._take_unbound_secret(pid, eff_url)
                 if migrated:
                     self._write_scrubbed_config(cfg)
                 return cfg
@@ -780,68 +866,67 @@ class AgentHarness:
         next_cfg.max_tokens = max(256, min(262144, int(next_cfg.max_tokens)))
         next_cfg.strict_repeat_failure_limit = max(0, int(next_cfg.strict_repeat_failure_limit))
         with self._lock:
+            # The keys are this agent folder's own entries (`_provider_secret_key` with scope, `PROVIDER_KEY_SCOPES`):
+            # only those are written or deleted. `provider:<id>`, from before the keys were bound to a URL, is still
+            # deleted as it always was.
             prev_override_url = _normalize_url(self._config.base_url_override)
             next_override_url = _normalize_url(next_cfg.base_url_override)
-            prev_override_key = _provider_secret_key("__override__", prev_override_url)
-            next_override_key = _provider_secret_key("__override__", next_override_url)
             if next_cfg.api_key_override == CLEAR_SECRET_SENTINEL:
-                self._secrets.delete_secret(prev_override_key)
-                self._secrets.delete_secret(next_override_key)
+                self._delete_provider_secret("__override__", prev_override_url)
+                self._delete_provider_secret("__override__", next_override_url)
                 self._secrets.delete_secret("provider:__override__")
                 next_cfg.api_key_override = ""
             elif is_masked_or_empty(next_cfg.api_key_override):
                 if next_override_url != prev_override_url:
-                    self._secrets.delete_secret(prev_override_key)
-                    self._secrets.delete_secret(next_override_key)
+                    self._delete_provider_secret("__override__", prev_override_url)
+                    self._delete_provider_secret("__override__", next_override_url)
                     self._secrets.delete_secret("provider:__override__")
                     next_cfg.api_key_override = ""
                 else:
                     next_cfg.api_key_override = (
-                        self._config.api_key_override or self._secrets.get_secret(next_override_key)
+                        self._config.api_key_override or self._read_provider_secret("__override__", next_override_url)
                     )
             else:
                 if next_override_url != prev_override_url:
-                    self._secrets.delete_secret(prev_override_key)
+                    self._delete_provider_secret("__override__", prev_override_url)
                 self._secrets.delete_secret("provider:__override__")
                 next_cfg.api_key_override = next_cfg.api_key_override.strip()
-                self._secrets.set_secret(next_override_key, next_cfg.api_key_override)
+                self._write_provider_secret("__override__", next_override_url, next_cfg.api_key_override)
 
             # Delete secrets of providers removed from provider_configs
             for removed_pid, removed_ucfg in self._config.provider_configs.items():
                 if removed_pid not in next_cfg.provider_configs:
                     removed_url = _effective_provider_url(removed_pid, removed_ucfg.base_url)
-                    self._secrets.delete_secret(_provider_secret_key(removed_pid, removed_url))
+                    self._delete_provider_secret(removed_pid, removed_url)
                     self._secrets.delete_secret(f"provider:{removed_pid}")
 
             for pid, ucfg in next_cfg.provider_configs.items():
                 prev_ucfg = self._config.provider_configs.get(pid)
                 prev_url = _effective_provider_url(pid, prev_ucfg.base_url) if prev_ucfg is not None else ""
                 next_url = _effective_provider_url(pid, ucfg.base_url)
-                prev_key_name = _provider_secret_key(pid, prev_url) if prev_ucfg is not None else ""
-                next_key_name = _provider_secret_key(pid, next_url)
                 legacy_key = f"provider:{pid}"
                 url_changed = bool(prev_ucfg is not None and next_url != prev_url)
                 if ucfg.api_key == CLEAR_SECRET_SENTINEL:
-                    if prev_key_name:
-                        self._secrets.delete_secret(prev_key_name)
-                    self._secrets.delete_secret(next_key_name)
+                    if prev_ucfg is not None:
+                        self._delete_provider_secret(pid, prev_url)
+                    self._delete_provider_secret(pid, next_url)
                     self._secrets.delete_secret(legacy_key)
                     ucfg.api_key = ""
                 elif is_masked_or_empty(ucfg.api_key):
                     if prev_ucfg is None or url_changed:
-                        if prev_key_name:
-                            self._secrets.delete_secret(prev_key_name)
-                        self._secrets.delete_secret(next_key_name)
+                        if prev_ucfg is not None:
+                            self._delete_provider_secret(pid, prev_url)
+                        self._delete_provider_secret(pid, next_url)
                         self._secrets.delete_secret(legacy_key)
                         ucfg.api_key = ""
                     else:
-                        ucfg.api_key = prev_ucfg.api_key or self._secrets.get_secret(next_key_name)
+                        ucfg.api_key = prev_ucfg.api_key or self._read_provider_secret(pid, next_url)
                 else:
-                    if url_changed and prev_key_name:
-                        self._secrets.delete_secret(prev_key_name)
+                    if url_changed:
+                        self._delete_provider_secret(pid, prev_url)
                     self._secrets.delete_secret(legacy_key)
                     ucfg.api_key = ucfg.api_key.strip()
-                    self._secrets.set_secret(next_key_name, ucfg.api_key)
+                    self._write_provider_secret(pid, next_url, ucfg.api_key)
 
             self._config = next_cfg
             set_router_ports(next_cfg.omnillm_router_ports)

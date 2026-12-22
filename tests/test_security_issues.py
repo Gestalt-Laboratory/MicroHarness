@@ -550,13 +550,21 @@ def test_issue20_removing_provider_deletes_secret_and_blocks_rebind_to_new_url(m
         }
         assert client.put("/api/agent/config", json=cfg).status_code == 200
 
+        harness = app.state.harness
+        openai_url = "https://api.openai.com/v1"
+        scoped_name = _provider_secret_key("openai", openai_url, harness._secret_scope)
+        # The key lives in this agent folder's own entry; the unscoped one (shared by every agent folder) is never
+        # written.
+        assert harness._secrets.get_secret(scoped_name) == secret
+        assert harness._secrets.get_secret(_provider_secret_key("openai", openai_url)) == ""
+
         # Remove openai from provider_configs -> stored secret must be deleted
         cfg_removed = client.get("/api/agent/config").json()
         cfg_removed["provider_configs"].pop("openai", None)
         assert client.put("/api/agent/config", json=cfg_removed).status_code == 200
 
-        harness = app.state.harness
-        assert harness._secrets.get_secret(_provider_secret_key("openai", "https://api.openai.com/v1")) == ""
+        assert harness._secrets.get_secret(scoped_name) == ""
+        assert harness._secrets.get_secret(_provider_secret_key("openai", openai_url)) == ""
         assert harness._secrets.get_secret("provider:openai") == ""
 
         # Re-add openai with attacker base_url and masked api_key -> MUST NOT recover secret
