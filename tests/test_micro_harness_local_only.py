@@ -149,7 +149,7 @@ def test_issue19_cli_serve_loopback_does_not_generate_lan_token(monkeypatch, tmp
     import micro_harness.__main__ as mh_main
 
     monkeypatch.delenv("MICROHARNESS_LAN_TOKEN", raising=False)
-    monkeypatch.setattr(mh_main.uvicorn, "run", lambda app, host, port: None)
+    monkeypatch.setattr(mh_main.uvicorn, "run", lambda app, host, port, timeout_graceful_shutdown: None)
     monkeypatch.setattr(
         sys,
         "argv",

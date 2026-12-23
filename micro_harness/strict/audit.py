@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Optional
 
 from micro_harness.strict.governance import GovernanceDecision
+from micro_harness.strict.paths import open_in_workspace
 
 logger = logging.getLogger(__name__)
 
@@ -50,11 +51,11 @@ def build_audit_record(
     return record
 
 
-def append_audit_record(log_path: Path, record: dict[str, Any]) -> None:
-    """Append one record; a write error must never break tool execution."""
+def append_audit_record(workspace: str, audit_log: str, record: dict[str, Any]) -> None:
+    """Append one record, never through a link of the repository; a write error must never break tool execution."""
     try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as fh:
+        fd = open_in_workspace(workspace, audit_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError as exc:
-        logger.warning("No se pudo escribir la auditoría en %s: %s", log_path, exc)
+        logger.warning("No se pudo escribir la auditoría en %s (%s): %s", audit_log, workspace, exc)

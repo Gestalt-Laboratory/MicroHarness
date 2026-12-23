@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
 import fnmatch
+import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
@@ -19,6 +24,7 @@ from micro_harness.command_env import command_environ
 MAX_READ_CHARS = 36000
 MAX_BASH_CHARS = 24000
 MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
+GREP_TIMEOUT_S = 20.0
 IGNORED_DIRS = {
     ".git",
     "node_modules",
@@ -29,6 +35,22 @@ IGNORED_DIRS = {
     ".pytest_cache",
     "dist",
     "build",
+}
+
+#: Folders no file tool touches, whoever allows it: this program's own data (settings, skills, MCP servers, keys and
+#: chats). `AgentHarness` adds its `agent_dir`; the Plataforma, all its data (`MICROHARNESS_PRIVATE_DIRS`).
+PRIVATE_DIRS: set[Path] = {
+    Path(p).expanduser().resolve() for p in os.environ.get("MICROHARNESS_PRIVATE_DIRS", "").split(os.pathsep) if p.strip()
+}
+#: Where the keys of a person are: a tool that walks folders skips them and one that names them is asked every time.
+CREDENTIAL_NAMES = {
+    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "gcloud", ".password-store", "keyrings", ".netrc",
+    ".git-credentials", ".pgpass", ".npmrc", ".pypirc", ".credentials.json",
+}
+#: What git, the shell, the editor or the session run without anyone asking: written there, a text is a command.
+SELF_RUNNING_NAMES = {
+    ".git", ".husky", ".envrc", ".vscode", ".idea", "autostart", "systemd", ".profile", ".bashrc", ".bash_profile",
+    ".bash_login", ".bash_logout", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".gitconfig", "config.fish", "conf.d",
 }
 
 CORE_TOOL_NAMES = {"read", "write", "edit", "bash", "list_dir", "glob", "grep"}
@@ -239,7 +261,39 @@ def _resolve_path(
         raise PermissionError(
             f"Ruta fuera del workspace permitido: {raw_path!r} ({target})"
         )
+    if any(target.is_relative_to(private) for private in PRIVATE_DIRS):
+        raise PermissionError(f"Ruta reservada: son los datos del propio agente o de la plataforma ({target})")
     return target
+
+
+def _programs_folder(name: str) -> bool:
+    """Whether *name*, right under the home folder, is where programs keep their settings and keys."""
+    return name.startswith(".") or name.lower() in ("appdata", "library")  # the disk of a Mac ignores case
+
+
+def guarded_access(
+    workspace: Path, tool: str, arguments: dict[str, Any], allowed_paths: Optional[list[str]] = None
+) -> str:
+    """Why this call of a file tool is asked every time, or "": it reads credentials, or writes something that runs by
+    itself. The path is the resolved one, so neither `..` nor a symlink hides it."""
+    try:
+        target = _resolve_path(workspace, str(arguments.get("path") or "."), allowed_paths=allowed_paths)
+    except (OSError, ValueError, RuntimeError):
+        return ""  # refused later, with its reason
+    home, root = Path.home().resolve(), Path(workspace).expanduser().resolve()
+    # With the home folder (or one above it) as the workspace, everything programs keep in it (keys, settings that run
+    # by themselves) is asked, without having to know each name; not a folder of those the person chose by itself.
+    if target != home and target.is_relative_to(home):
+        top = home / target.relative_to(home).parts[0]
+        chosen = [root, *(Path(p).expanduser().resolve() for p in allowed_paths or [] if str(p or "").strip())]
+        if _programs_folder(top.name) and not any(folder.is_relative_to(top) for folder in chosen):
+            return "es la configuración de tus programas"
+    parts = {part.lower() for part in (target.relative_to(root) if target.is_relative_to(root) else target).parts}
+    if parts & CREDENTIAL_NAMES:
+        return "son credenciales"
+    if tool in ("write", "edit") and parts & SELF_RUNNING_NAMES:
+        return "ese archivo ejecuta órdenes por sí solo"
+    return ""
 
 
 def tool_read(
@@ -324,7 +378,56 @@ def tool_edit(
     return True, diff or f"Actualizado {target}."
 
 
-def _run_bash_sync(workspace: Path, command: str, timeout: int) -> tuple[bool, str]:
+def _kill_command(proc: subprocess.Popen[str]) -> None:
+    """Kill the command and everything it started: its process group, or on Windows its process tree."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
+def _left_running(group: int) -> bool:
+    """Whether the process group of a command that ended still has processes. Its leader is gone, and no new process gets
+    that number while the group lives: if there is one with it, the group is someone else's by now."""
+    try:
+        os.killpg(group, 0)
+    except OSError:
+        return False
+    try:
+        os.kill(group, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+async def stop_leftovers(groups: set[int], grace_s: float = 1.0) -> None:
+    """End what the commands of *groups* left in the background: SIGTERM and, after *grace_s*, SIGKILL."""
+    pending = {group for group in groups if _left_running(group)}
+    groups.clear()
+    for group in pending:
+        with contextlib.suppress(OSError):
+            os.killpg(group, signal.SIGTERM)
+    deadline = time.monotonic() + grace_s
+    while (pending := {group for group in pending if _left_running(group)}) and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    for group in pending:
+        with contextlib.suppress(OSError):
+            os.killpg(group, signal.SIGKILL)
+
+
+def _run_bash_sync(
+    workspace: Path, command: str, timeout: int, stopped: Optional[Callable[[], bool]] = None,
+    running: Optional[list[subprocess.Popen[str]]] = None, leftovers: Optional[set[int]] = None,
+) -> tuple[bool, str]:
+    """Run *command*; past *timeout*, or once *stopped* says so («Detener»), it and its children are killed. *running*
+    gets the process, for whoever stops waiting for it; *leftovers*, its process group if it ends well and leaves
+    something in the background, for `stop_leftovers`."""
     ws = workspace if workspace.exists() else Path.cwd()
     if sys.platform == "win32":
         shell = shutil.which("powershell") or "powershell"
@@ -336,6 +439,7 @@ def _run_bash_sync(workspace: Path, command: str, timeout: int) -> tuple[bool, s
 
     kwargs: dict[str, Any] = {
         "cwd": str(ws),
+        "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
         "text": True,
@@ -345,19 +449,43 @@ def _run_bash_sync(workspace: Path, command: str, timeout: int) -> tuple[bool, s
     }
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kwargs["start_new_session"] = True  # its own process group: the kill reaches what it leaves in the background
 
+    limit = max(1, min(300, int(timeout or 60)))
     try:
-        res = subprocess.run(argv, timeout=max(1, min(300, int(timeout or 60))), **kwargs)
-        out = (res.stdout or "").strip()
-        if len(out) > MAX_BASH_CHARS:
-            out = out[:MAX_BASH_CHARS] + "\n... [salida truncada]"
-        ok = res.returncode == 0
-        return ok, f"[exit={res.returncode}]\n{out}" if out else f"[exit={res.returncode}] (sin salida)"
-    except subprocess.TimeoutExpired as exc:
-        partial = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        return False, f"Timeout tras {timeout}s.\n{partial[:4000]}"
-    except Exception as exc:
+        proc = subprocess.Popen(argv, **kwargs)
+    except (OSError, ValueError) as exc:
         return False, f"Error ejecutando comando: {exc}"
+    if running is not None:
+        running.append(proc)
+    deadline = time.monotonic() + limit
+    ended = ""
+    while True:
+        try:
+            out = (proc.communicate(timeout=0.2)[0] or "").strip()
+            break
+        except subprocess.TimeoutExpired:
+            if stopped is not None and stopped():
+                ended = "Comando detenido por el usuario."
+            elif time.monotonic() >= deadline:
+                ended = f"Timeout tras {limit}s."
+            if ended:
+                _kill_command(proc)
+                try:
+                    out = (proc.communicate(timeout=5)[0] or "").strip()
+                except subprocess.TimeoutExpired:  # a child in another session keeps the pipe
+                    out = ""
+                return False, f"{ended}\n{out[:4000]}"
+    if leftovers is not None and os.name != "nt" and _left_running(proc.pid):
+        for group in list(leftovers):  # those that ended meanwhile: their number may be another group's some day
+            if not _left_running(group):
+                leftovers.discard(group)
+        leftovers.add(proc.pid)
+    if len(out) > MAX_BASH_CHARS:
+        out = out[:MAX_BASH_CHARS] + "\n... [salida truncada]"
+    ok = proc.returncode == 0
+    return ok, f"[exit={proc.returncode}]\n{out}" if out else f"[exit={proc.returncode}] (sin salida)"
 
 
 def _format_size(num_bytes: int) -> str:
@@ -389,6 +517,16 @@ def _match_glob(rel_posix: str, pattern: str) -> bool:
     return False
 
 
+def _is_skipped(entry: os.DirEntry[str]) -> bool:
+    """Whether a walk leaves this entry out: noisy folders, credentials (files too), this program's own data and what
+    programs keep in the home folder."""
+    if entry.name.lower() in CREDENTIAL_NAMES or Path(entry.path) in PRIVATE_DIRS:
+        return True
+    if _programs_folder(entry.name) and Path(entry.path).parent == Path.home().resolve():
+        return True
+    return entry.name in IGNORED_DIRS and entry.is_dir(follow_symlinks=False)
+
+
 def _iter_workspace_files(root: Path):
     """Yield `(abs_path, rel_posix)` pruning noisy IGNORED_DIRS."""
     stack: list[Path] = [root]
@@ -402,10 +540,10 @@ def _iter_workspace_files(root: Path):
         for entry in entries:
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if entry.name in IGNORED_DIRS:
+                    if _is_skipped(entry):
                         continue
                     subdirs.append(Path(entry.path))
-                elif entry.is_file(follow_symlinks=False):
+                elif entry.is_file(follow_symlinks=False) and not _is_skipped(entry):
                     p = Path(entry.path)
                     rel = p.relative_to(root).as_posix()
                     yield p, rel
@@ -452,7 +590,7 @@ def tool_list_dir(
             except OSError:
                 continue
             if is_dir:
-                if entry.name in IGNORED_DIRS:
+                if _is_skipped(entry):
                     continue
                 lines.append(f"{prefix}{entry.name}/ [dir]")
                 if depth < depth_limit:
@@ -578,11 +716,54 @@ def tool_grep(
     return True, f"{header}\n{body}"
 
 
+_WORKER = "import json, sys; from micro_harness import tools; tools._worker_main(json.load(sys.stdin))"
+
+
+def _worker_main(call: dict[str, Any]) -> None:
+    PRIVATE_DIRS.update(map(Path, call["private"]))
+    try:
+        ok, output = tool_grep(Path(call["workspace"]), **call["arguments"])
+    except Exception as exc:  # noqa: BLE001 - its text goes to the model, as from `execute_core_tool`
+        ok, output = False, f"Error en `grep`: {exc}"
+    json.dump([ok, output], sys.stdout)
+
+
+async def _grep_in_process(workspace: Path, **arguments: Any) -> tuple[bool, str]:
+    """`tool_grep` in a process of its own, killed after `GREP_TIMEOUT_S`: `re` keeps the GIL while it backtracks, so a
+    pattern such as ``(a+)+$`` froze every session, and a thread can't be stopped."""
+    if getattr(sys, "frozen", False):  # the packaged app is no Python to run `-c` with: there it stays in a thread
+        return await asyncio.to_thread(tool_grep, workspace, **arguments)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", _WORKER,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        cwd=str(Path(__file__).resolve().parents[1]), env=command_environ(),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+    )
+    call = json.dumps({"workspace": str(workspace), "arguments": arguments, "private": [str(p) for p in PRIVATE_DIRS]}).encode("utf-8")
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(call), GREP_TIMEOUT_S)
+    except TimeoutError:
+        return False, (
+            f"La búsqueda superó los {GREP_TIMEOUT_S:.0f} s: simplifica la expresión regular (cuantificadores anidados "
+            "como `(a+)+`) o limita la ruta."
+        )
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    if proc.returncode != 0:
+        return False, "Error en `grep`: la búsqueda terminó de forma inesperada."
+    ok, output = json.loads(out)
+    return bool(ok), str(output)
+
+
 async def execute_core_tool(
     workspace: Path,
     name: str,
     arguments: dict[str, Any],
     allowed_paths: Optional[list[str]] = None,
+    stopped: Optional[Callable[[], bool]] = None,
+    leftovers: Optional[set[int]] = None,
 ) -> tuple[bool, str]:
     try:
         if name == "read":
@@ -613,15 +794,14 @@ async def execute_core_tool(
                 allowed_paths,
             )
         if name == "grep":
-            return await asyncio.to_thread(
-                tool_grep,
+            return await _grep_in_process(
                 workspace,
-                str(arguments.get("pattern") or ""),
-                str(arguments.get("path") or "."),
-                str(arguments.get("glob_filter") or ""),
-                bool(arguments.get("case_sensitive", False)),
-                int(arguments.get("max_matches") or 100),
-                allowed_paths,
+                pattern=str(arguments.get("pattern") or ""),
+                path=str(arguments.get("path") or "."),
+                glob_filter=str(arguments.get("glob_filter") or ""),
+                case_sensitive=bool(arguments.get("case_sensitive", False)),
+                max_matches=int(arguments.get("max_matches") or 100),
+                allowed_paths=allowed_paths,
             )
         if name == "write":
             return await asyncio.to_thread(
@@ -641,12 +821,22 @@ async def execute_core_tool(
                 allowed_paths,
             )
         if name == "bash":
-            return await asyncio.to_thread(
-                _run_bash_sync,
-                workspace,
-                str(arguments.get("command") or ""),
-                int(arguments.get("timeout") or 60),
-            )
+            running: list[subprocess.Popen[str]] = []
+            try:
+                return await asyncio.to_thread(
+                    _run_bash_sync,
+                    workspace,
+                    str(arguments.get("command") or ""),
+                    int(arguments.get("timeout") or 60),
+                    stopped,
+                    running,
+                    leftovers,
+                )
+            except asyncio.CancelledError:
+                # Ctrl+C in the CLI, or the server stopping: in a process group of its own, neither reaches the command.
+                for proc in running:
+                    _kill_command(proc)
+                raise
         return False, f"Herramienta desconocida: {name}"
     except Exception as exc:
         return False, f"Error en `{name}`: {exc}"

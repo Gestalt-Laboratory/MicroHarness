@@ -711,9 +711,13 @@ export function StatusTab({ project, notify, reloadProjects }: TabProps) {
   const [history, setHistory] = useState<any[]>([])
   const [llm, setLlm] = useState(false)
   const [llmLocal, setLlmLocal] = useState(false)
+  const [llmCloud, setLlmCloud] = useState(false)
   useEffect(() => {
     hubGet('/api/wizard/llm').then(
-      (s) => setLlmLocal(!!s.local),
+      (s) => {
+        setLlmLocal(!!s.local)
+        setLlmCloud(!!s.cloud)
+      },
       () => {},
     )
   }, [])
@@ -768,6 +772,10 @@ export function StatusTab({ project, notify, reloadProjects }: TabProps) {
       }
       let path = `/api/projects/${pid}/ingest`
       let body: Record<string, unknown> = { action: kind, llm: (kind === 'scan' || kind === 'docs') && llmRef.current && (!project.confidential || llmLocal) }
+      if (body.llm && llmCloud) {
+        if (!window.confirm('Documentar con IA envía el código y los documentos del proyecto a un modelo en la nube y puede gastar saldo. ¿Seguir?')) return
+        body.confirm = true
+      }
       if (kind === 'check') {
         path = `/api/projects/${pid}/status/code`
         body = {}
@@ -791,7 +799,7 @@ export function StatusTab({ project, notify, reloadProjects }: TabProps) {
         notify((e as Error).message)
       }
     },
-    [pid, llmLocal],
+    [pid, llmLocal, llmCloud],
   )
   // When a job ends: refresh, and after a scan or a drift check the code again (what they changed).
   const finished = useCallback(

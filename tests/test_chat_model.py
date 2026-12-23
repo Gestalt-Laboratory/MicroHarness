@@ -177,7 +177,7 @@ def test_the_route_refuses_a_public_model_for_an_nda_chat(tmp_path: Path, monkey
 
 @pytest.mark.anyio
 async def test_the_hub_tells_which_projects_are_nda(tmp_path: Path) -> None:
-    from micro_harness.ck_hub import SessionProjects, write_selection
+    from micro_harness.ck_hub import REGISTRY_UNREADABLE, SessionProjects, write_selection
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -185,6 +185,9 @@ async def test_the_hub_tells_which_projects_are_nda(tmp_path: Path) -> None:
     class Hub:
         def __init__(self, items, fail=False):
             self.items, self.fail = items, fail
+
+        def registry_files(self):
+            return []
 
         def client(self, timeout: float = 0):
             hub = self
@@ -208,8 +211,10 @@ async def test_the_hub_tells_which_projects_are_nda(tmp_path: Path) -> None:
     sel = tmp_path / "sel.json"
     sp = SessionProjects(Hub(items), lambda: str(sel))
     assert await sp.nda("s1", str(repo)) == ["nda"]  # its workspace
-    assert await sp.nda("s1", str(tmp_path)) == []
+    assert await sp.nda("s1", str(tmp_path)) == ["nda"]  # a folder that holds it: one `read` away
+    assert await sp.nda("s1", str(tmp_path / "otro")) == []
     write_selection(str(sel), "s1", ["normal", "nda"])
-    assert await sp.nda("s1", str(tmp_path)) == ["nda"]  # one of the chosen ones
+    assert await sp.nda("s1", str(tmp_path / "otro")) == ["nda"]  # one of the chosen ones
     down = SessionProjects(Hub(items, fail=True), lambda: str(sel))
-    assert await down.nda("s1", str(tmp_path)) == ["nda", "normal"]  # hub unreadable: the chosen ones count as NDA
+    # hub unreadable: the chosen ones count as NDA, with a doubt that doesn't mark the chat
+    assert await down.nda("s1", str(tmp_path)) == [REGISTRY_UNREADABLE, "nda", "normal"]

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from micro_harness.ck_hub import (
     HubService,
+    write_selection,
     create_ck_hub_router,
     hub_service_command,
     is_allowed,
@@ -52,8 +53,8 @@ def make_client(tmp_path: Path, *, confidential: bool = False, base_url: str = "
     hub = HubService("http://127.0.0.1:8765", autostart=False, transport=fake_hub(seen))
     calls: dict[str, Any] = {}
 
-    async def complete(system: str, user: str, max_tokens: int) -> tuple[str, str]:
-        calls["system"], calls["user"] = system, user
+    async def complete(system: str, user: str, max_tokens: int, private: bool) -> tuple[str, str]:
+        calls["system"], calls["user"], calls["private"] = system, user, private
         return answer, "local/qwen"
 
     env = {"CK_HUB_DB_PATH": str(tmp_path / "hub.db")}
@@ -270,14 +271,15 @@ async def test_a_running_hub_without_our_token_is_read_from_its_file(tmp_path: P
     assert not await remote.healthy()  # a remote hub's token is never taken from this machine's files
 
 
-def _as_platform_user(app: Any, role: str, projects: str) -> Any:
+def _as_platform_user(app: Any, role: str, projects: str, nda: bool = True) -> Any:
     """What `local_only`'s middleware leaves in the request for a request through the Plataforma's gateway."""
-    from micro_harness.local_only import PLATFORM_PROJECTS_SCOPE_KEY, PLATFORM_ROLE_SCOPE_KEY
+    from micro_harness.local_only import PLATFORM_NDA_SCOPE_KEY, PLATFORM_PROJECTS_SCOPE_KEY, PLATFORM_ROLE_SCOPE_KEY
 
     async def wrapped(scope, receive, send):
         if scope["type"] == "http":
             scope[PLATFORM_ROLE_SCOPE_KEY] = role
             scope[PLATFORM_PROJECTS_SCOPE_KEY] = projects
+            scope[PLATFORM_NDA_SCOPE_KEY] = nda
         await app(scope, receive, send)
 
     return wrapped
@@ -301,3 +303,28 @@ def test_a_platform_user_sees_only_the_projects_of_their_router_key(tmp_path: Pa
     # An administrator (or no gateway) sees them all.
     admin = TestClient(_as_platform_user(client.app, "administrador", ""), base_url="http://127.0.0.1")
     assert {p["project_id"] for p in admin.get("/api/ck/hub/api/projects").json()["items"]} == every
+
+
+@pytest.mark.parametrize("projects", ["*", "pagos,nda"])
+def test_an_account_not_marked_nda_does_not_see_the_confidential_projects(tmp_path: Path, projects: str):
+    client, seen, calls = make_client(tmp_path, answer="{}")
+    write_selection(str(tmp_path / "chat-projects.json"), "s1", ["pagos", "nda"])
+
+    def as_account(role: str, nda: bool) -> TestClient:
+        return TestClient(_as_platform_user(client.app, role, projects, nda), base_url="http://127.0.0.1")
+
+    dev = as_account("desarrollador", False)
+    assert [p["project_id"] for p in dev.get("/api/ck/hub/api/projects").json()["items"]] == ["pagos"]
+    assert dev.get("/api/ck/hub/api/projects/pagos/vault").status_code == 200
+    for path in ("nda/vault", "nda/vault/note/contrato", "%6Eda/vault", "otro-que-el-hub-no-conoce/vault"):
+        assert dev.get(f"/api/ck/hub/api/projects/{path}").status_code == 403, path
+    assert not any("/nda" in req.url.path for req in seen)
+    assert dev.get("/api/ck/chat-projects/s1").json()["projects"] == ["pagos"]
+    assert dev.put("/api/ck/chat-projects/s1", json={"projects": ["nda"]}).status_code == 403
+    for sees in (as_account("desarrollador", True), as_account("administrador", False)):
+        assert [p["project_id"] for p in sees.get("/api/ck/hub/api/projects").json()["items"]] == ["pagos", "nda"]
+        assert sees.get("/api/ck/hub/api/projects/nda/vault").status_code == 200
+    draft = {"project_id": "pagos", "description": "Los importes, en céntimos"}
+    for nda in (False, True):
+        as_account("administrador", nda).post("/api/ck/specs-draft", json=draft)
+        assert calls["private"] is nda

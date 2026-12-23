@@ -8,13 +8,18 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
-from micro_harness.browser import extract_url_origin
+from micro_harness.browser import extract_url_origin, validate_browser_url
 
 PermissionMode = Literal["strict", "balanced", "allow_all"]
 RiskLevel = Literal["read", "write", "execute", "browser_read", "browser_interact", "mcp"]
 PermissionDecision = Literal["allow_once", "allow_session", "deny"]
 
-NEVER_SESSION_ALLOW_SCOPES: frozenset[str] = frozenset({"skill:write:global"})
+# Asked every time: a global skill, a browser action whose site isn't known (it would approve any site), and a file with
+# credentials or that runs by itself (`tools.guarded_access`).
+GUARDED_SCOPE = "tool:guarded"
+NEVER_SESSION_ALLOW_SCOPES: frozenset[str] = frozenset(
+    {"skill:write:global", "browser:interact", "browser:eval", GUARDED_SCOPE}
+)
 
 PERMISSION_MODE_LABELS: dict[PermissionMode, str] = {
     "strict": "Estricto (pedir permiso por acción)",
@@ -26,6 +31,14 @@ PERMISSION_MODE_LABELS: dict[PermissionMode, str] = {
 def _short_arg(val: Any, max_len: int = 80) -> str:
     txt = str(val or "").strip().replace("\n", " ")
     return txt if len(txt) <= max_len else txt[: max_len - 3] + "..."
+
+
+def _opened_origin(raw_url: str) -> str:
+    """The site `open` goes to, read from the address the browser is given (`foro.es` is `https://foro.es`), or ""."""
+    try:
+        return extract_url_origin(validate_browser_url(raw_url, allow_private_network=True))
+    except ValueError:
+        return ""
 
 
 def classify_tool_action(
@@ -72,16 +85,22 @@ def classify_tool_action(
 
     if tool_name == "browser":
         action = str(args.get("action") or "snapshot").strip().lower()
-        target_origin = extract_url_origin(str(args.get("url") or "")) or browser_current_origin
+        subaction = str(args.get("subaction") or "list").strip().lower()
+        opens = action == "open" or (action == "tabs" and subaction == "new")
+        # Only those go to the model's `url`: any other action happens in the page the session has open, so an approval
+        # for one site can't be spent on another by writing its address in `url`.
+        target_origin = _opened_origin(str(args.get("url") or "")) if opens else browser_current_origin
         if action in ("snapshot", "screenshot", "get_text"):
             return "browser_read", "browser:read", f"Navegador: lectura ({action})"
-        if action == "tabs" and str(args.get("subaction") or "list").strip().lower() == "list":
+        if action == "tabs" and subaction == "list":
             return "browser_read", "browser:read", "Navegador: listar pestañas"
         if action == "eval":
             snippet = _short_arg(args.get("script") or "", 80)
             scope_key = f"browser:eval:{target_origin}" if target_origin else "browser:eval"
             return "execute", scope_key, f"Navegador: ejecutar JS (`{snippet}`)"
-        detail = _short_arg(args.get("url") or args.get("selector") or args.get("text") or args.get("ref") or "")
+        detail = _short_arg((args.get("url") if opens else "") or args.get("selector") or args.get("text") or args.get("ref") or "")
+        if not opens and target_origin:
+            detail = f"{detail} en {target_origin}".strip()
         scope_key = f"browser:interact:{target_origin}" if target_origin else "browser:interact"
         return (
             "browser_interact",

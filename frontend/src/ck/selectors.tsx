@@ -548,7 +548,7 @@ export function ModelSelector({ sessionId }: { sessionId: string }) {
           <div className="ckp-ctx-caption">Modelo de este chat{data?.provider ? ` · ${data.provider}` : ''}</div>
           {nda.length ? (
             <div className="ckp-ctx-note" data-tone="danger">
-              {`Proyecto NDA (${nda.join(', ')}): sólo modelos privados, que no salen de los equipos de la compañía.`}
+              {`Chat con NDA (${nda.join(', ')}): sólo modelos privados, que no salen de los equipos de la compañía.`}
             </div>
           ) : null}
           <input

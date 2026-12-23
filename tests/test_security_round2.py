@@ -76,6 +76,10 @@ async def test_issue13_execute_action_rejects_forbidden_urls_and_redirect(monkey
 
     async def fake_cdp(method: str, params: dict[str, Any] | None = None, timeout: float = 20.0):
         p = params or {}
+        if method == "Target.createBrowserContext":
+            return {"browserContextId": "ctx-1"}
+        if method == "Target.createTarget":
+            return {"targetId": "t1"}
         if method == "Page.navigate":
             nav_urls.append(str(p.get("url") or ""))
             return {}
@@ -101,6 +105,7 @@ async def test_issue13_execute_action_rejects_forbidden_urls_and_redirect(monkey
 
     monkeypatch.setattr(mgr, "_ensure_browser", fake_ensure)
     monkeypatch.setattr(mgr, "_cdp", fake_cdp)
+    monkeypatch.setattr(mgr, "_browser_cdp", fake_cdp)
     monkeypatch.setattr(
         "micro_harness.browser.socket.getaddrinfo",
         lambda host, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
@@ -324,6 +329,7 @@ async def test_issue16_browser_hardening_isolation_cdp_and_untrusted_markers(mon
 
     monkeypatch.setattr(mgr, "_ensure_browser", fake_ensure)
     monkeypatch.setattr(mgr, "_cdp", fake_cdp)
+    monkeypatch.setattr(mgr, "_browser_cdp", fake_cdp)
     monkeypatch.setattr(mgr, "_refresh_tabs", fake_refresh)
     monkeypatch.setattr(
         "micro_harness.browser.socket.getaddrinfo",
@@ -567,6 +573,7 @@ async def test_issue25_sessions_navigate_in_isolated_targets_and_block_unresolva
     monkeypatch.setattr(mgr, "_connect_ws", fake_connect_ws)
     monkeypatch.setattr(mgr, "_refresh_tabs", fake_refresh_tabs)
     monkeypatch.setattr(mgr, "_cdp", fake_cdp)
+    monkeypatch.setattr(mgr, "_browser_cdp", fake_cdp)
 
     # Session A opens alpha.example and sets a cookie in its context
     res_a = await mgr.execute_action({"action": "open", "url": "https://alpha.example/home"}, session_id="sess-A")

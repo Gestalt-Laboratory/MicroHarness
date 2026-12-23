@@ -48,6 +48,9 @@ class FakeHub:
     def __init__(self, items: list[dict[str, Any]] | None, fail: bool = False) -> None:
         self.items, self.fail, self.calls = items, fail, 0
 
+    def registry_files(self) -> list[Path]:
+        return []
+
     def client(self, timeout: float = 0):
         hub = self
 

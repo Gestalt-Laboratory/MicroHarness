@@ -209,6 +209,13 @@ class TurnStart:
     events: list[dict[str, Any]] = field(default_factory=list)
 
 
+UNTRUSTED_CHECKS = (
+    "Verificación imposible: las comprobaciones de `ck-standards.yml` son órdenes que trae el repositorio y nadie ha "
+    "confiado en esta carpeta. Dile a la persona que, si confía en ella, lo marque en el aviso del espacio de trabajo y "
+    "repita la petición; no hay otra forma de verificar."
+)
+
+
 @dataclass
 class _Session:
     workspace: str = ""
@@ -240,6 +247,8 @@ class _Session:
     # The product's wrapping of the checks this turn (`HarnessExtension.check_command`/`before_verification`).
     check_command: Optional[CheckCommandHook] = None
     before_verification: Optional[BeforeVerification] = None
+    # Whether the commands of the repository's `ck-standards.yml` may run (`begin_turn(run_profile_checks=…)`).
+    run_profile_checks: bool = True
     # The last failed verification's signature and how many failed in a row with it (`repeat_failure_limit`).
     failure_signature: Optional[str] = None
     failure_count: int = 0
@@ -534,6 +543,7 @@ class StrictHarness:
         check_command: Optional[CheckCommandHook] = None,
         before_verification: Optional[BeforeVerification] = None,
         handoff: bool = True,
+        run_profile_checks: bool = True,
     ) -> TurnStart:
         """Start a turn: a fresh cycle, the handoff, the request kind and the initial context.
 
@@ -554,7 +564,10 @@ class StrictHarness:
         (``HarnessExtension.check_command`` and ``before_verification``, bound to the session).
 
         ``handoff``: whether to resume a handoff left in the workspace (``HarnessExtension.strict_handoff``); without
-        it the file is neither read nor written this turn."""
+        it the file is neither read nor written this turn.
+
+        ``run_profile_checks``: whether ``run_verification`` may run the commands of ``ck-standards.yml``. They come
+        with the repository, so not from a folder nobody has trusted: there the verification fails saying so."""
         sess = self._session(session_id, workspace)
         # The question the previous turn asked the person (`ask_user`): this turn's request is its answer.
         answering = sess.state.awaiting_user
@@ -565,6 +578,7 @@ class StrictHarness:
         sess.product_protected = _protected_entries(protected_paths, workspace)
         sess.check_command = check_command
         sess.before_verification = before_verification
+        sess.run_profile_checks = run_profile_checks
         st = sess.state
         out = TurnStart()
 
@@ -746,6 +760,16 @@ class StrictHarness:
         ids = [n for n in (normalize_citation_id(i) for i in note_ids) if n]
         if ids:
             mark_context_loaded(sess.state, ids)
+
+    def server_context_missing(self, session_id: str, refusal: str) -> None:
+        """OmniLLm's router was to add the project's context and gave no note, and the engine can't be asked either
+        (*refusal*): the turn goes on as without a project, or its plan could never cite anything."""
+        sess = self._sessions.get(session_id)
+        if sess is None or sess.outside_project is not None or sess.state.delivered_notes:
+            return
+        reason = kag.no_project_reason(refusal)
+        sess.outside_project = (reason, True)
+        self._outside_project(sess, f"no hay contexto de Context Kernel para este turno. {reason}", True)
 
     # ------------------------------------------------------------------ per step
 
@@ -1034,7 +1058,7 @@ class StrictHarness:
                 record["evidence"] = evidence
         if tool_name == "decline_change" and sess.state.declined is not None:
             record["declined"] = {"reason": sess.state.declined.reason, "requirements": sess.state.declined.requirements}
-        audit_mod.append_audit_record(Path(sess.workspace) / self.cfg.audit_log, record)
+        audit_mod.append_audit_record(sess.workspace, self.cfg.audit_log, record)
 
     def _plan_record(self, sess: _Session) -> Optional[dict[str, Any]]:
         st = sess.state
@@ -1414,13 +1438,17 @@ class StrictHarness:
         except (OSError, ValueError) as exc:
             record_verification_result(st, False)
             return False, self._failed(sess, call_id, f"No se pudo inspeccionar el cambio: {exc}")
+        from_profile = standards_checks(standards)
+        if from_profile and not sess.run_profile_checks:
+            record_verification_result(st, False)
+            return False, self._failed(sess, call_id, UNTRUSTED_CHECKS)
         sess.verified_snapshot = None
         st.phase = "verify"
         prepared = await self._before_checks(sess, abort_event)
         if prepared:
             record_verification_result(st, False)
             return False, self._failed(sess, call_id, f"Verificación fallida: {prepared}")
-        checks = [*self.cfg.checks, *standards_checks(standards)]
+        checks = [*self.cfg.checks, *from_profile]
         env = minimal_check_env(os.environ) if self.cfg.check_env == "minimal" else None
         report = await run_verification(checks, sess.workspace, abort_event, env, sess.check_command)
         # Outside every project there is nothing to verify with: the change passes, pending human review.

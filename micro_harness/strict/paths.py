@@ -119,3 +119,55 @@ def is_in_scope(target_path: str, scope_files: Sequence[str], workspace: str | N
         elif _relative(allowed, target) == '':
             return True
     return False
+
+
+def open_in_workspace(workspace: str, file: str, flags: int) -> int:
+    """A descriptor of the harness's own *file* (audit log, handoff) under *workspace*, following no link.
+
+    The repository may be someone else's: with ``.context-kernel/audit.jsonl`` (or ``.context-kernel`` itself) a
+    symlink to ``~/.bash_profile``, appending a record would write there. Missing folders are created (0700) and a new
+    file is private (0600). A link anywhere below the workspace, a hard link or anything but a regular file is an
+    ``OSError``. An absolute *file* (only the headless runner sets one) is opened as given, its last part not followed.
+    """
+    nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    flags |= nofollow | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NONBLOCK', 0)  # a FIFO never blocks the turn
+    create = bool(flags & os.O_CREAT)
+    if os.path.isabs(file):
+        if create:
+            os.makedirs(os.path.dirname(file), exist_ok=True)
+        fd = os.open(file, flags, 0o600)
+    elif nofollow and os.open in os.supports_dir_fd:
+        *folders, name = [part for part in file.replace('\\', '/').split('/') if part not in ('', '.')]
+        if '..' in (*folders, name):
+            raise PermissionError(f'Ruta fuera del workspace: {file}')
+        folder = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            for part in folders:
+                if create:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=folder)
+                    except FileExistsError:
+                        pass
+                inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | nofollow, dir_fd=folder)
+                os.close(folder)
+                folder = inner
+            fd = os.open(name, flags, 0o600, dir_fd=folder)
+        finally:
+            os.close(folder)
+    else:  # Windows: no O_NOFOLLOW; the physical location (symlinks, junctions) must be the written one
+        target = os.path.join(workspace, file)
+        if _scoped_path(workspace, file) is None:
+            raise PermissionError(f'Ruta enlazada fuera del workspace: {file}')
+        if create:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+        fd = os.open(target, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise PermissionError(f'No es un archivo propio del workspace: {file}')
+        if flags & os.O_WRONLY and not flags & os.O_APPEND:
+            os.ftruncate(fd, 0)  # truncated only now: O_TRUNC would empty a hard-linked file before this check
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd

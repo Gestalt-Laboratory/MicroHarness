@@ -248,7 +248,7 @@ export function NewProject({ notify, onCreated, onCancel, initialFolder }: NewPr
         const started =
           task.key === 'index'
             ? await hubPost(`${base}/index`, { confirm: true })
-            : await hubPost(`${base}/ingest`, { action: task.key, llm: useLlm && llmAllowed })
+            : await hubPost(`${base}/ingest`, { action: task.key, llm: useLlm && llmAllowed, confirm: useLlm && llm.cloud })
         mark(task.key, { job: started })
         const done = await waitForJob(started)
         const facts = ingestFacts(task.key, done.output)
@@ -383,7 +383,7 @@ export function NewProject({ notify, onCreated, onCancel, initialFolder }: NewPr
             <span style={{ display: 'block', fontWeight: 500 }}>Documentar y limpiar con IA</span>
             <span style={S.muted}>
               {llmAllowed
-                ? `El modelo ${llm.local ? `local${llm.model ? ` (${llm.model})` : ''}` : 'configurado'} redacta qué hace cada método sin documentar y los resúmenes funcionales, y limpia la documentación. Queda como borrador de IA, para revisar; tarda más.`
+                ? `El modelo ${llm.local ? `local${llm.model ? ` (${llm.model})` : ''}` : 'configurado'} redacta qué hace cada método sin documentar y los resúmenes funcionales, y limpia la documentación. Queda como borrador de IA, para revisar; tarda más.${llm.cloud ? ' Es un modelo en la nube: recibe el código y los documentos, y puede gastar saldo.' : ''}`
                 : form.confidential
                   ? 'No hay un modelo local configurado (CK_LLM_BASE_URL de loopback al arrancar MicroHarness): un proyecto NDA sólo admite uno de este equipo.'
                   : 'No hay ningún modelo configurado para la ingesta (CK_LLM_BASE_URL, OPENAI_API_KEY o DEEPSEEK_API_KEY).'}

@@ -117,6 +117,17 @@ PLATFORM_ADMIN_ROLE = "administrador"
 #: router key publishes. Only read with a non-administrator role, so it too can only take rights away.
 PLATFORM_PROJECTS_HEADER = "x-plataforma-proyectos"
 PLATFORM_PROJECTS_SCOPE_KEY = "plataforma_proyectos"
+PLATFORM_ACCOUNT_HEADER = "x-plataforma-usuario"
+PLATFORM_ACCOUNT_SCOPE_KEY = "plataforma_usuario"
+#: `1` when that person's account is marked NDA, whatever its role: what it writes only goes to private models. An
+#: account that isn't (nor administers) doesn't see the confidential projects, not even with `*`.
+PLATFORM_NDA_HEADER = "x-plataforma-nda"
+PLATFORM_NDA_SCOPE_KEY = "plataforma_nda"
+
+
+def _same_token(supplied: str, expected: str) -> bool:
+    """In constant time and as bytes: `compare_digest` raises on a str that isn't ASCII, and that was a 500."""
+    return hmac.compare_digest(supplied.encode("utf-8", "replace"), expected.encode("utf-8", "replace"))
 
 
 def platform_projects(scope: Any) -> set[str] | None:
@@ -126,6 +137,27 @@ def platform_projects(scope: Any) -> set[str] | None:
     raw = scope.get(PLATFORM_PROJECTS_SCOPE_KEY) if hasattr(scope, "get") else None
     values = {p.strip() for p in str(raw or "").split(",") if p.strip()}
     return None if "*" in values else values
+
+
+def platform_user(scope: Any) -> str:
+    """The Plataforma account a request comes from, whatever its role; "" without a gateway in front."""
+    return str(scope.get(PLATFORM_ACCOUNT_SCOPE_KEY) or "").strip().lower() if hasattr(scope, "get") else ""
+
+
+def platform_account(scope: Any) -> str | None:
+    """`platform_user`, when it may only see its own chats; None = no restriction (an administrator, or no gateway).
+    "" (a gateway that didn't say who) owns nothing."""
+    return platform_user(scope) if platform_role_restricted(scope) else None
+
+
+def platform_nda(scope: Any) -> bool:
+    """Whether the Plataforma account a request comes from is marked NDA."""
+    return bool(scope.get(PLATFORM_NDA_SCOPE_KEY)) if hasattr(scope, "get") else False
+
+
+def sees_confidential_projects(scope: Any) -> bool:
+    """False for an account that isn't NDA nor an administrator; a gateway that doesn't say counts as «not NDA»."""
+    return not platform_role_restricted(scope) or platform_nda(scope)
 
 
 def platform_role_restricted(scope: Any) -> bool:
@@ -846,7 +878,7 @@ class LocalOnlyMiddleware:
             raw_next = (form.get("next") or ["/"])[0]
 
         next_path = self._sanitize_next_path(raw_next)
-        if not supplied or not hmac.compare_digest(supplied, expected_token):
+        if not supplied or not _same_token(supplied, expected_token):
             if wants_json:
                 await self._send_json(send, 401, {"detail": "Token LAN inválido."})
             else:
@@ -905,7 +937,7 @@ class LocalOnlyMiddleware:
         internal = self._internal_token()
         if internal:
             supplied_internal = headers.get(INTERNAL_TOKEN_HEADER, "")
-            if not hmac.compare_digest(supplied_internal.encode("utf-8"), internal.encode("utf-8")):
+            if not _same_token(supplied_internal, internal):
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                     return
@@ -916,7 +948,11 @@ class LocalOnlyMiddleware:
         if role:
             scope[PLATFORM_ROLE_SCOPE_KEY] = role
             scope[PLATFORM_PROJECTS_SCOPE_KEY] = headers.get(PLATFORM_PROJECTS_HEADER, "")
+            scope[PLATFORM_ACCOUNT_SCOPE_KEY] = headers.get(PLATFORM_ACCOUNT_HEADER, "")
+            scope[PLATFORM_NDA_SCOPE_KEY] = headers.get(PLATFORM_NDA_HEADER, "").strip() == "1"
         else:
+            scope.pop(PLATFORM_NDA_SCOPE_KEY, None)
+            scope.pop(PLATFORM_ACCOUNT_SCOPE_KEY, None)
             scope.pop(PLATFORM_ROLE_SCOPE_KEY, None)
             scope.pop(PLATFORM_PROJECTS_SCOPE_KEY, None)
 
@@ -945,7 +981,7 @@ class LocalOnlyMiddleware:
                 is_websocket=(scope["type"] == "websocket"),
                 cookie_name=self._cookie_name,
             )
-            if not supplied or not hmac.compare_digest(supplied, expected_token):
+            if not supplied or not _same_token(supplied, expected_token):
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                     return

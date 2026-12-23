@@ -13,9 +13,12 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from micro_harness.strict.paths import open_in_workspace
+
 StrictPhase = Literal['understand', 'plan', 'execute', 'verify', 'register', 'done']
 
 DEFAULT_BRIDGE_STATE_FILE = '.context-kernel/bridge-state.json'
+MAX_HANDOFF_CHARS = 2_000_000
 
 VALID_PHASES: frozenset[str] = frozenset({'understand', 'plan', 'execute', 'verify', 'register', 'done'})
 
@@ -93,12 +96,10 @@ def _resolve_handoff_path(workspace: str, rel_file: str) -> str:
 
 def load_handoff_file(workspace: str, file: str | None = None) -> LoadedHandoff | None:
     """Loads ``.context-kernel/bridge-state.json`` (HandoffBundle or dsh_state wrapper) if valid."""
-    path = _resolve_handoff_path(workspace, file or DEFAULT_BRIDGE_STATE_FILE)
-    if not os.path.exists(path):
-        return None
     try:
-        with open(path, encoding='utf-8', errors='replace') as handle:
-            parsed = _as_record(json.loads(handle.read()))
+        fd = open_in_workspace(workspace, file or DEFAULT_BRIDGE_STATE_FILE, os.O_RDONLY)  # never through a link
+        with os.fdopen(fd, encoding='utf-8', errors='replace') as handle:
+            parsed = _as_record(json.loads(handle.read(MAX_HANDOFF_CHARS)))
     except (OSError, ValueError):
         return None
     gov = _as_record(parsed.get('governance'))
@@ -174,7 +175,6 @@ def save_handoff_file(
     ``meta`` is a :class:`HandoffMeta` or a mapping with ``session_id``, ``agent`` and ``prompt_briefing``.
     """
     path = _resolve_handoff_path(workspace, file or DEFAULT_BRIDGE_STATE_FILE)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     session_id = _meta_value(meta, 'session_id')
     agent = _meta_value(meta, 'agent')
     prompt_briefing = _meta_value(meta, 'prompt_briefing')
@@ -205,6 +205,7 @@ def save_handoff_file(
     }
     if prompt_briefing:
         payload['prompt_briefing'] = prompt_briefing
-    with open(path, 'w', encoding='utf-8', newline='') as handle:
+    fd = open_in_workspace(workspace, file or DEFAULT_BRIDGE_STATE_FILE, os.O_WRONLY | os.O_CREAT)
+    with os.fdopen(fd, 'w', encoding='utf-8', newline='') as handle:
         handle.write(json.dumps(payload, indent=2, ensure_ascii=False) + '\n')
     return path

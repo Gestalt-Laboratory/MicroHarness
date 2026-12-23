@@ -8,14 +8,22 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from micro_harness.browser import BROWSER_TOOL_SCHEMA
 from micro_harness.engine import AgentConfig, AgentHarness, EndpointInfo, SessionBusy, audit_log_path_error
 from micro_harness.context_kernel import remote_router_error
-from micro_harness.local_only import is_remote_scope, workspace_within
+from micro_harness.local_only import (
+    is_remote_scope,
+    platform_account,
+    platform_nda,
+    platform_projects,
+    platform_user,
+    sees_confidential_projects,
+    workspace_within,
+)
 from micro_harness.mcp_client import MCPServerConfig
 from micro_harness.permissions import PermissionDecision
 from micro_harness.providers import (
@@ -82,6 +90,7 @@ class SkillSaveBody(BaseModel):
 
 class BrowserActionBody(BaseModel):
     action: str
+    session_id: Optional[str] = None  # the open chat: its page and cookies; none: the panel's own
     url: Optional[str] = None
     ref: Optional[int] = None
     selector: Optional[str] = None
@@ -122,7 +131,32 @@ def create_agent_router(
     endpoint_provider: Callable[[], EndpointInfo],
 ) -> APIRouter:
     """Create mountable FastAPI router for micro_harness."""
-    router = APIRouter(tags=["micro-harness"])
+
+    def _owned(request: Request, session_id: str) -> bool:
+        account = platform_account(request.scope)
+        if account is None:
+            return True
+        session = harness.sessions.get_session(session_id) if session_id and account else None
+        return session is not None and session.owner == account
+
+    def _session_access(request: Request) -> None:
+        """Every route with a chat: an account that isn't an administrator reaches only its own (404 for the others',
+        as if they didn't exist)."""
+        session_id = request.path_params.get("session_id")
+        if session_id is not None and not _owned(request, session_id):
+            raise HTTPException(status_code=404, detail="Sesión no encontrada")
+
+    def _browser_panel(request: Request) -> Optional[str]:
+        """The browser session (cookies included) of the panel a person drives by hand: each account has its own."""
+        account = platform_account(request.scope)
+        return None if account is None else f"panel:{account}"
+
+    def _pending_of(request: Request, request_id: str) -> None:
+        pending = harness.permissions.get_pending(request_id)
+        if pending is not None and not _owned(request, pending.session_id):
+            raise HTTPException(status_code=404, detail="Solicitud de aprobación no encontrada")
+
+    router = APIRouter(tags=["micro-harness"], dependencies=[Depends(_session_access)])
 
     def _check_remote_workspace(request: Request, workspace: Optional[str]) -> None:
         """From another machine (the UI exposed on the LAN) only the configured workspace or a trusted one — chosen on
@@ -139,8 +173,28 @@ def create_agent_router(
                 "configurado o uno de confianza; las demás carpetas las elige un administrador en este equipo.",
             )
 
+    async def _check_account_folder(request: Request, folder: str) -> None:
+        """A Plataforma account limited to some projects doesn't open a chat in the repository of another one; one that
+        isn't marked NDA, in a folder of a confidential project."""
+        if harness.folder_project is None:
+            return
+        if not sees_confidential_projects(request.scope) and await harness.session_nda("", folder):
+            raise HTTPException(
+                status_code=403,
+                detail="Esa carpeta es de un proyecto confidencial (NDA) y tu cuenta no está marcada como NDA.",
+            )
+        allowed = platform_projects(request.scope)
+        if allowed is None:
+            return
+        project = await harness.folder_project(folder)
+        if project and project not in allowed:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Esa carpeta es del proyecto «{project}», que no está entre los de tu cuenta.",
+            )
+
     @router.get("/status")
-    async def agent_status() -> dict[str, Any]:
+    async def agent_status(request: Request) -> dict[str, Any]:
         base_ep = endpoint_provider()
         ep = harness.resolve_endpoint(base_ep)
         cfg = harness.get_config()
@@ -148,7 +202,7 @@ def create_agent_router(
         servers = harness.mcp.active_servers()
         ws_path = Path((cfg.workspace_dir or harness.default_workspace).strip()).expanduser()
         skills = harness.skills.list_skills(ws_path) if cfg.enable_skills else []
-        bstate = harness.browser.get_state()
+        bstate = harness.browser.get_state(session_id=_browser_panel(request))
         return {
             "ready": ep.ready and bool(ep.base_url),
             "base_url": ep.base_url,
@@ -250,11 +304,19 @@ def create_agent_router(
         return harness.trust_workspace(body.workspace, trusted=body.trusted)
 
     @router.get("/approvals")
-    async def list_approvals() -> list[dict[str, Any]]:
-        return harness.list_pending_approvals()
+    async def list_approvals(request: Request) -> list[dict[str, Any]]:
+        return [p for p in harness.list_pending_approvals() if _owned(request, p["session_id"])]
 
     @router.post("/approvals/{approval_id}")
-    async def respond_approval(approval_id: str, body: ToolApprovalBody) -> dict[str, bool]:
+    async def respond_approval(request: Request, approval_id: str, body: ToolApprovalBody) -> dict[str, bool]:
+        if body.decision == "allow_always" and is_remote_scope(request.scope):
+            # It writes `tool_approvals` in the agent's settings, for every account: as restricted as PUT /config.
+            raise HTTPException(
+                status_code=403,
+                detail="«Permitir siempre» cambia los ajustes del agente para todos: sólo lo hace un administrador en "
+                "este equipo. Aprueba esta vez o en esta sesión.",
+            )
+        _pending_of(request, approval_id)
         ok = harness.resolve_approval(approval_id, body.decision)
         if not ok:
             raise HTTPException(status_code=404, detail="Solicitud de aprobación no encontrada")
@@ -345,11 +407,14 @@ def create_agent_router(
         }
 
     @router.get("/permissions/pending")
-    async def list_pending_permissions(session_id: Optional[str] = Query(default=None)) -> list[dict[str, Any]]:
-        return harness.permissions.list_pending(session_id=session_id)
+    async def list_pending_permissions(
+        request: Request, session_id: Optional[str] = Query(default=None)
+    ) -> list[dict[str, Any]]:
+        return [p for p in harness.permissions.list_pending(session_id=session_id) if _owned(request, p["session_id"])]
 
     @router.post("/permissions/{request_id}/respond")
-    async def respond_permission(request_id: str, body: PermissionRespondBody) -> dict[str, bool]:
+    async def respond_permission(request: Request, request_id: str, body: PermissionRespondBody) -> dict[str, bool]:
+        _pending_of(request, request_id)
         ok = harness.permissions.resolve(request_id, body.decision, body.reason)
         if not ok:
             raise HTTPException(status_code=404, detail="Solicitud de permiso no encontrada o ya resuelta")
@@ -424,18 +489,23 @@ def create_agent_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/browser/state")
-    async def get_browser_state(session_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
-        return harness.browser.get_state(session_id=session_id)
+    async def get_browser_state(request: Request, session_id: Optional[str] = Query(default=None)) -> dict[str, Any]:
+        if session_id and not _owned(request, session_id):
+            raise HTTPException(status_code=404, detail="Sesión no encontrada")
+        return harness.browser.get_state(session_id=session_id or _browser_panel(request))
 
     @router.post("/browser/action")
-    async def run_browser_action(body: BrowserActionBody) -> dict[str, Any]:
+    async def run_browser_action(request: Request, body: BrowserActionBody) -> dict[str, Any]:
+        if body.session_id and not _owned(request, body.session_id):
+            raise HTTPException(status_code=404, detail="Sesión no encontrada")
         cfg = harness.get_config()
-        args = body.model_dump(exclude_none=True)
+        args = body.model_dump(exclude_none=True, exclude={"session_id"})
         res = await harness.browser.execute_action(
             args,
             headless_default=cfg.browser_headless,
             custom_binary=cfg.browser_executable,
             allow_private_network=cfg.browser_allow_private_network,
+            session_id=body.session_id or _browser_panel(request) or "default",
         )
         return {
             "ok": res.ok,
@@ -493,15 +563,24 @@ def create_agent_router(
         return FileResponse(target)
 
     @router.get("/sessions")
-    async def list_sessions() -> list[dict[str, Any]]:
-        return [s.model_dump(mode="json") for s in harness.sessions.list_sessions()]
+    async def list_sessions(request: Request) -> list[dict[str, Any]]:
+        account = platform_account(request.scope)
+        return [
+            s.model_dump(mode="json")
+            for s in harness.sessions.list_sessions()
+            if account is None or (account and s.owner == account)
+        ]
 
     @router.post("/sessions")
     async def create_session(request: Request, body: CreateSessionBody) -> dict[str, Any]:
         _check_remote_workspace(request, body.workspace)
         cfg = harness.get_config()
         ws = body.workspace.strip() or cfg.workspace_dir or harness.default_workspace
-        sess = harness.sessions.create_session(title=body.title, workspace=ws)
+        await _check_account_folder(request, ws)
+        # Always who opened it: an administrator sees every chat, and must keep its own if the role changes.
+        sess = harness.sessions.create_session(
+            title=body.title, workspace=ws, owner=platform_user(request.scope), nda_account=platform_nda(request.scope)
+        )
         return sess.model_dump(mode="json")
 
     @router.get("/sessions/{session_id}")
@@ -545,7 +624,11 @@ def create_agent_router(
 
     @router.delete("/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, bool]:
-        return {"deleted": harness.sessions.delete_session(session_id)}
+        harness.abort(session_id)
+        deleted = harness.sessions.delete_session(session_id)
+        if deleted:
+            await harness.browser.close_session(session_id)  # what it had logged into goes with it
+        return {"deleted": deleted}
 
     @router.post("/sessions/{session_id}/abort")
     async def abort_session(session_id: str) -> dict[str, bool]:
@@ -569,8 +652,17 @@ def create_agent_router(
         _check_remote_workspace(request, body.workspace)
         if not body.message.strip() and not body.images:
             raise HTTPException(status_code=400, detail="Mensaje vacío")
-        if harness.sessions.get_session(session_id) is None:
+        session = harness.sessions.get_session(session_id)
+        if session is None:
             raise HTTPException(status_code=404, detail="Sesión no encontrada")
+        await _check_account_folder(request, harness.turn_folder(session, harness.get_config(), body.workspace))
+
+        try:
+            images = [harness.uploaded_image(img) for img in body.images]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if platform_nda(request.scope):
+            harness.sessions.mark_nda_account(session_id)
 
         async def sse_gen():
             async for event in harness.run_turn(
@@ -578,7 +670,7 @@ def create_agent_router(
                 user_message=body.message,
                 endpoint_info=endpoint_provider(),
                 workspace_override=body.workspace,
-                images=body.images or None,
+                images=images or None,
             ):
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
             yield "data: [DONE]\n\n"

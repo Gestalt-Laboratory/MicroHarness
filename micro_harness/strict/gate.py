@@ -61,7 +61,7 @@ EDIT_TOOLS: frozenset[str] = frozenset({"edit", "write"})
 _MANIFEST = re.compile(
     r"(?:^|[\\/])(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|"
     r"yarn\.lock|bun\.lockb?|pyproject\.toml|uv\.lock|poetry\.lock|Pipfile(?:\.lock)?|requirements[^\\/]*\.(?:txt|in)|"
-    r"\.python-version|\.node-version|\.nvmrc)$",
+    r"uv\.toml|\.python-versions?|\.node-version|\.nvmrc)$",
     re.IGNORECASE,
 )
 

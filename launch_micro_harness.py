@@ -18,6 +18,7 @@ from pathlib import Path
 
 import uvicorn
 
+from micro_harness.command_env import hide_environ
 from micro_harness.local_only import (
     build_allowed_origins,
     get_lan_ipv4_addresses,
@@ -76,10 +77,12 @@ def wait_for_server(
     deadline = time.monotonic() + timeout
     headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
     ssl_ctx = ssl.create_default_context(cafile=ssl_certfile) if ssl_certfile else None
+    # Straight to this server: through `http_proxy` the LAN token would go to the proxy, and its answer would count.
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ssl_ctx))
     while time.monotonic() < deadline:
         try:
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=1.5, context=ssl_ctx) as resp:
+            with direct.open(req, timeout=1.5) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -154,6 +157,7 @@ def resolve_window_icon() -> str | None:
 
 
 def main() -> None:
+    hide_environ()  # the commands of the agent are its children: they would read its tokens from /proc
     parser = argparse.ArgumentParser(description="MicroHarness Desktop Launcher")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
@@ -232,6 +236,8 @@ def main() -> None:
         "port": port,
         "log_level": "warning" if frozen else "info",
         "ws": "websockets",
+        # An open turn is cancelled, and its command with it, instead of keeping the server up.
+        "timeout_graceful_shutdown": 2,
     }
     if tls_info:
         uv_kwargs["ssl_certfile"] = str(tls_info[0])

@@ -137,7 +137,10 @@ export function StrictOptions({ config, onChange }: { config: AgentConfig; onCha
         </div>
         <label className="toggle-row" title="Sólo cuenta con un modelo local verificado: una URL loopback de un proveedor marcado «motor local, no un proxy» o el router de OmniLLm (127.0.0.1:7870 u otro puerto suyo indicado abajo, que recibe X-OmniLLm-Confidencial: 1). Con cualquier otro la sesión nunca es confidencial">
           <input type="checkbox" checked={!!cfg.ck_confidential} onChange={(e) => set({ ck_confidential: e.target.checked })} />
-          <span>Sesión confidencial (NDA): sólo con un modelo local verificado</span>
+          <span>
+            Sesión confidencial (NDA): sólo con un modelo local verificado. Los chats que se usen con ella quedan marcados para
+            siempre, aunque después la quites: ni un modelo público ni el vault de un proyecto normal los recibe
+          </span>
         </label>
         <div className="field">
           <label title="El router de OmniLLm en 127.0.0.1 cuenta como modelo local verificado sólo en estos puertos (7870, el suyo por defecto, siempre cuenta). Pon aquí el puerto si lo cambiaste en OmniLLm.">

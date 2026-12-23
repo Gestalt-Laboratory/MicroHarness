@@ -6,6 +6,8 @@ from typing import Any, Literal, Optional
 import httpx
 from pydantic import BaseModel, Field
 
+from micro_harness.context_kernel import ROUTER_OF_ANOTHER_USER, router_of_another_user, uses_env_proxy
+
 
 class AIProviderInfo(BaseModel):
     id: str
@@ -281,7 +283,7 @@ def _extract_model_ids(payload: Any) -> list[str]:
 
 async def detect_omnillm_server() -> dict[str, Any]:
     """Probe local OmniLLm ports (7860..7865) and engines to discover active server and models."""
-    async with httpx.AsyncClient(timeout=1.5) as client:
+    async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
         for port in range(7860, 7866):
             try:
                 r = await client.get(f"http://127.0.0.1:{port}/api/engines/status")
@@ -352,6 +354,8 @@ async def test_provider_connection(
     url_base = base_url.strip().rstrip("/")
     if not url_base:
         return {"ok": False, "error": "URL base vacía", "models": []}
+    if router_of_another_user(url_base):
+        return {"ok": False, "error": ROUTER_OF_ANOTHER_USER, "models": []}
 
     headers: dict[str, str] = {"Accept": "application/json", **(extra_headers or {})}
     candidate_urls: list[str] = []
@@ -375,7 +379,7 @@ async def test_provider_connection(
             root_url = url_base[:-3] if url_base.endswith("/v1") else url_base
             candidate_urls.append(f"{root_url}/api/tags")
 
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=uses_env_proxy(base_url)) as client:
         last_status = None
         last_err = ""
         for target_url in candidate_urls:

@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -31,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Optional
 
+from micro_harness.ck_hub import guard_nda_projects
 from micro_harness.engine import AgentHarness, EndpointInfo
 from micro_harness.mcp_client import MCPServerConfig
 
@@ -225,6 +228,7 @@ async def run_headless(args: argparse.Namespace, out: IO[str], stdin: Optional[I
     tmp = None if args.agent_dir else tempfile.TemporaryDirectory(prefix="mh-headless-", ignore_cleanup_errors=True)
     agent_dir = Path(args.agent_dir).expanduser() if args.agent_dir else Path(tmp.name)  # type: ignore[union-attr]
     harness = AgentHarness(agent_dir=agent_dir, default_workspace=ws)
+    finished = False
     try:
         if servers is not None:
             harness.mcp.use_servers(servers)
@@ -254,6 +258,7 @@ async def run_headless(args: argparse.Namespace, out: IO[str], stdin: Optional[I
         cfg.ck_server_name = args.ck_server_name
         cfg.ck_confidential = bool(args.confidential)
         harness.use_config(cfg)
+        guard_nda_projects(harness)
 
         ep = EndpointInfo(
             base_url=cfg.base_url_override,
@@ -281,15 +286,26 @@ async def run_headless(args: argparse.Namespace, out: IO[str], stdin: Optional[I
             if t == "done":
                 ev = {k: v for k, v in ev.items() if k != "session"}
             _emit(out, ev)
+        finished = True
     except Exception as exc:  # noqa: BLE001 - reported as the run's error, never a traceback on stdout
+        finished = True
         summary.add({"type": "error", "error": str(exc)})
         _emit(out, {"type": "error", "error": str(exc)})
     finally:
-        await harness.close()
+        await harness.close(keep_leftovers=finished)  # stopped (SIGTERM), nothing of it stays
         if tmp is not None:
             tmp.cleanup()
     _emit(out, summary.to_dict(time.monotonic() - start))
     return 1 if summary.errors else 0
+
+
+async def _run_until_stopped(args: argparse.Namespace, out: IO[str]) -> int:
+    """`run_headless`, cancelled by SIGTERM: its command, in a process group of its own, doesn't outlive it."""
+    task = asyncio.current_task()
+    if task is not None:
+        with contextlib.suppress(NotImplementedError):  # Windows
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    return await run_headless(args, out)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -298,7 +314,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
     if args.prompt == "-" and hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
-    return asyncio.run(run_headless(args, sys.stdout))
+    try:
+        return asyncio.run(_run_until_stopped(args, sys.stdout))
+    except asyncio.CancelledError:
+        return 143  # 128 + SIGTERM
 
 
 if __name__ == "__main__":

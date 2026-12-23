@@ -5,10 +5,22 @@
 
 type Where = Pick<Location, 'href' | 'search'>
 
+/** The path `ref` leads to from this page, without its last slashes; null if requests under it would leave this origin.
+ *  Asked to the browser's own parser, which drops tabs and line breaks (`/\t/host` is `//host`) and dots (`/.//host`). */
+function ownPath(ref: string, where: Where): string | null {
+  try {
+    const url = new URL(ref, where.href)
+    const path = url.pathname.replace(/\/+$/, '')
+    return url.origin === new URL(where.href).origin && !path.startsWith('//') ? path : null
+  } catch {
+    return null
+  }
+}
+
 export function apiBase(where: Where = window.location): string {
   const param = new URLSearchParams(where.search).get('api_base')
-  if (param !== null && /^\/(?!\/)/.test(param) && !param.includes('\\')) return param.replace(/\/+$/, '')
-  return new URL('.', where.href).pathname.replace(/\/+$/, '')
+  const asked = param?.startsWith('/') ? ownPath(param, where) : null
+  return asked ?? ownPath('.', where) ?? ''
 }
 
 let cached: string | null = null

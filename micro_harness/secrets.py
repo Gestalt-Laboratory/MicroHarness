@@ -284,6 +284,8 @@ class SecretStore:
                     data.pop(key, None)
                     self._write_fallback(data)
             else:
+                # Clear any older OS keyring entry so it cannot shadow the fallback secret on read.
+                self._os_delete(key)
                 data[key] = clean
                 self._write_fallback(data)
 

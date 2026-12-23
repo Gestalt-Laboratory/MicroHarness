@@ -167,6 +167,8 @@ export const AgentPage: React.FC<AgentPageProps> = ({
   const [pendingApproval, setPendingApproval] = useState<ToolApprovalRequest | null>(null)
 
   const bottomRef = useRef<HTMLDivElement>(null)
+  const openChat = useRef('')
+  openChat.current = activeSession?.id || ''
 
   const flash = (msg: string) => {
     setFeedback(msg)
@@ -184,7 +186,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
       api.agentListTools().catch(() => null),
       api.getUpdateStatus(updateBase).catch(() => null),
       api.agentListSkills().catch(() => []),
-      api.agentBrowserState().catch(() => null),
+      api.agentBrowserState(activeSession?.id).catch(() => null),
     ])
     setStatus(st)
     setConfig(cfg)
@@ -320,6 +322,15 @@ export const AgentPage: React.FC<AgentPageProps> = ({
     refreshAgentState().catch(() => {})
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [serverState.status])
+
+  useEffect(() => {
+    const id = activeSession?.id
+    if (!id) return
+    api
+      .agentBrowserState(id)
+      .then((s) => openChat.current === id && setBrowserState(s))
+      .catch(() => {})
+  }, [activeSession?.id])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -584,7 +595,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
             } else if (t === 'permission_resolved') {
               setPendingPermission(null)
               setDenyReason('')
-            } else if (t === 'browser_update' && ev.state) {
+            } else if (t === 'browser_update' && ev.state && openChat.current === targetSession.id) {
               setBrowserState(ev.state as BrowserState)
               setBrowserPanelOpen(true)
             } else if (t === 'strict_state') {
@@ -1118,14 +1129,16 @@ export const AgentPage: React.FC<AgentPageProps> = ({
                         >
                           Permitir esta vez
                         </button>
-                        <button
-                          className="btn btn-sm"
-                          type="button"
-                          disabled={resolvingPerm}
-                          onClick={() => handleRespondPermission('allow_session')}
-                        >
-                          Permitir en esta sesión ({pendingPermission.scope_key})
-                        </button>
+                        {!pendingPermission.every_time && (
+                          <button
+                            className="btn btn-sm"
+                            type="button"
+                            disabled={resolvingPerm}
+                            onClick={() => handleRespondPermission('allow_session')}
+                          >
+                            Permitir en esta sesión ({pendingPermission.scope_key})
+                          </button>
+                        )}
                         <button
                           className="btn btn-sm btn-danger"
                           type="button"
@@ -1145,7 +1158,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
             {workspaceTrust?.requires_confirmation && (
               <div className="alert-banner" style={{ padding: '8px 12px', fontSize: 12.5, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <span>
-                  Este workspace incluye <code className="mono">{workspaceTrust.instruction_files.join(', ')}</code> y aún no es de confianza; sus instrucciones se omiten hasta que lo apruebes.
+                  Este workspace incluye <code className="mono">{workspaceTrust.instruction_files.join(', ')}</code> y aún no es de confianza: sus instrucciones y comprobaciones se omiten hasta que lo apruebes.
                 </span>
                 <div style={{ display: 'flex', gap: 6 }}>
                   <button
@@ -1340,6 +1353,7 @@ export const AgentPage: React.FC<AgentPageProps> = ({
           {/* Integrated Browser Split-Pane */}
           {browserPanelOpen && (
             <BrowserPanel
+              sessionId={activeSession?.id || ''}
               browserState={browserState}
               onStateChange={(next) => setBrowserState(next)}
               onOpenOptions={() => setSubTab('options')}

@@ -4,7 +4,8 @@ Naming of newly declared symbols, newly imported packages, forbidden patterns, a
 installs in shell commands. Only what a call *introduces* is judged: names/imports already present
 in the replaced text, the removed patch lines or the previous file content are not, so legacy code
 never blocks a fix that does not touch it. Analysis is lexical (fragments of code rarely parse) and
-synchronous, so it can run inside a tool guard.
+synchronous, so it can run inside a tool guard; the ``forbidden_pattern`` of a repository, which can take
+for ever, are searched in a process of their own (``_search_patterns``), so call it from a thread.
 
 Port of Context Kernel's ``standards-guard/src/analysis.ts``. JavaScript regex semantics are kept:
 ``\\w``/``\\d``/``\\b`` are ASCII, ``\\s`` is JavaScript's whitespace set and ``^`` in multiline
@@ -13,12 +14,16 @@ patterns also matches after ``\\r``, U+2028 and U+2029.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import subprocess
+import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from micro_harness.command_env import command_environ
 from micro_harness.strict.python_stdlib import PYTHON_STDLIB
 from micro_harness.strict.standards import LoadedStandards, js_str
 from micro_harness.strict.versions import JS_WS_CLASS, js_trim, satisfies_pep440, satisfies_semver
@@ -429,6 +434,51 @@ def _relative(root: str, path: str) -> str | None:
     return "" if rel == "." else rel
 
 
+#: How long the ``forbidden_pattern`` of a profile may take, all together, with one write.
+RULES_TIMEOUT_S = 5.0
+
+# One line per pattern, as soon as it is known: what it finds in the added text and not in the removed one, or null.
+_PATTERNS_WORKER = """import json, re, sys
+patterns, added, removed = json.load(sys.stdin)
+for pattern in patterns:
+    try:
+        rx = re.compile(pattern, re.MULTILINE | re.ASCII)
+    except re.error:
+        rx = None  # an invalid pattern is a profile problem, not the agent's
+    hit = rx.search(added) if rx else None
+    print(json.dumps(hit[0][:60] if hit and not rx.search(removed) else None), flush=True)
+"""
+
+
+def _search_patterns(patterns: list[str], write: WriteIntent) -> list[str | None]:
+    """What each pattern forbids in *write* (None: nothing). Shorter than *patterns* when the next one took too long:
+    they come with the repository, and ``re`` holds the interpreter while it backtracks, so one such as ``(a+)+$``
+    stopped every chat."""
+    if not patterns:
+        return []
+    call = json.dumps([patterns, write.added, write.removed])
+    if getattr(sys, "frozen", False):  # the packaged app is no Python to run `-c` with
+        out: list[str | None] = []
+        for pattern in patterns:
+            try:
+                rx = re.compile(pattern, re.MULTILINE | re.ASCII)
+            except re.error:
+                out.append(None)
+                continue
+            hit = rx.search(write.added)
+            out.append(hit[0][:60] if hit and not rx.search(write.removed) else None)
+        return out
+    try:
+        printed = subprocess.run(
+            [sys.executable, "-I", "-c", _PATTERNS_WORKER], input=call.encode("ascii"), stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=RULES_TIMEOUT_S, env=command_environ(), check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        ).stdout
+    except subprocess.TimeoutExpired as exc:
+        printed = exc.stdout or b""
+    return [json.loads(line) for line in printed.split(b"\n")[:-1]]
+
+
 def check_write(write: WriteIntent, loaded: LoadedStandards) -> list[Violation]:
     """Violations a write introduces against a loaded (``kind == 'ok'``) profile."""
     if loaded.kind != "ok" or loaded.profile is None:
@@ -512,22 +562,24 @@ def check_write(write: WriteIntent, loaded: LoadedStandards) -> list[Violation]:
                 )
 
     # Human-written forbidden patterns (only on the added text).
+    rules = []
     for rule in profile.get("rules") or []:
-        pattern = rule.get("forbidden_pattern")
-        if not pattern:
+        if not rule.get("forbidden_pattern"):
             continue
         paths = rule.get("paths") or []
         if paths and not any(rel.startswith(re.sub(r"\A\./", "", js_str(p))) for p in paths):
             continue
-        try:
-            rx = re.compile(js_str(pattern), re.MULTILINE | re.ASCII)
-        except re.error:
-            continue  # an invalid pattern is a profile problem, not the agent's
-        hit = rx.search(write.added)
-        if hit and not rx.search(write.removed):
-            violations.append(
-                Violation(f"rules.{rule['id']}", f"{rule['description']} (en {rel}: `{hit[0][:60]}`)")
-            )
+        rules.append(rule)
+    hits = _search_patterns([js_str(rule["forbidden_pattern"]) for rule in rules], write)
+    for rule, hit in zip(rules, hits):
+        if hit is not None:
+            violations.append(Violation(f"rules.{rule['id']}", f"{rule['description']} (en {rel}: `{hit}`)"))
+    if len(hits) < len(rules):  # not judged: refused
+        violations.append(Violation(
+            f"rules.{rules[len(hits)]['id']}",
+            f"no se ha podido comprobar {rel}: el `forbidden_pattern` de esta regla tarda demasiado con este texto. "
+            "Díselo al usuario: hay que simplificarlo en el perfil (cuantificadores anidados como `(a+)+`).",
+        ))
     return violations
 
 

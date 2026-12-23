@@ -11,10 +11,12 @@ answered only when the page was opened on this machine (loopback `Host` and clie
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import time
@@ -25,11 +27,19 @@ from typing import Any, Awaitable, Callable, Mapping, Optional
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from micro_harness.context_kernel import is_verified_confidential_session
-from micro_harness.local_only import is_loopback_host, parse_host_port, platform_projects, platform_role_restricted
+from micro_harness.local_only import (
+    is_loopback_host,
+    parse_host_port,
+    platform_account,
+    platform_nda,
+    platform_projects,
+    platform_role_restricted,
+    sees_confidential_projects,
+)
 from micro_harness.strict.chat_selections import chat_specs_file, read_chat_selections
 from micro_harness.strict.kag import chat_projects_file
 
@@ -121,6 +131,8 @@ def is_local_only(method: str, path: str) -> bool:
 
 NOT_YOURS_ERROR = ("Ese proyecto no está entre los tuyos: un administrador lo publica en tu clave del router "
                    "(«Usuarios y claves»).")
+NDA_PROJECT_ERROR = ("Ese proyecto es confidencial (NDA) y tu cuenta no está marcada como NDA: la marca la pone un "
+                     "administrador en «Cuentas».")
 _PROJECT_PATH = re.compile(r"^/api/projects/([^/]+)")
 
 
@@ -140,10 +152,15 @@ def project_refused(request: Request, pathname: str) -> str | None:
 
 def only_allowed_projects(request: Request, payload: Any) -> Any:
     """`GET /api/projects` with only the projects that request may see."""
-    allowed = platform_projects(request.scope)
-    if allowed is None or not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+    allowed, sees_nda = platform_projects(request.scope), sees_confidential_projects(request.scope)
+    if (allowed is None and sees_nda) or not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         return payload
-    items = [p for p in payload["items"] if isinstance(p, dict) and p.get("project_id") in allowed]
+    items = [
+        p for p in payload["items"]
+        if isinstance(p, dict)
+        and (allowed is None or p.get("project_id") in allowed)
+        and (sees_nda or p.get("confidential") is False)
+    ]
     return {**payload, "items": items, **({"count": len(items)} if "count" in payload else {})}
 
 
@@ -274,7 +291,17 @@ class HubService:
 
     def client(self, timeout: float = 120.0) -> httpx.AsyncClient:
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else None
-        return httpx.AsyncClient(base_url=self.hub_url, timeout=timeout, transport=self.transport, headers=headers)
+        return httpx.AsyncClient(
+            base_url=self.hub_url, timeout=timeout, transport=self.transport, headers=headers, trust_env=False
+        )
+
+    def registry_files(self) -> list[Path]:
+        """Where the hub's registry of projects (`hub.db`) may be: with none there, there are no NDA projects."""
+        db = (os.environ.get("CK_HUB_DB_PATH") or "").strip()
+        files = [Path(db).expanduser()] if db else []
+        if self.repo_dir:
+            files.append(Path(self.repo_dir) / "hub" / ".context-kernel" / "hub.db")
+        return [*files, Path.home() / ".context-kernel" / "hub.db"]
 
     def token_files(self) -> list[Path]:
         """Where a hub started without `CK_HUB_TOKEN` leaves the one it made up (`hub.token`, next to `hub.db`)."""
@@ -551,7 +578,7 @@ def _json(status: int, payload: Any) -> JSONResponse:
     return JSONResponse(payload, status_code=status, headers={"cache-control": "no-store"})
 
 
-Complete = Callable[[str, str, int], Awaitable[tuple[str, str]]]
+Complete = Callable[[str, str, int, bool], Awaitable[tuple[str, str]]]
 
 
 def create_ck_hub_router(
@@ -560,13 +587,24 @@ def create_ck_hub_router(
     is_confidential: Callable[[], bool],
     complete: Complete,
     session_workspace: Callable[[str], Optional[str]],
+    session_owner: Optional[Callable[[str], str]] = None,
     env: Mapping[str, str] | None = None,
 ) -> APIRouter:
     """`/api/ck/...`: `info`, the chat selections, `specs-draft` and `hub/<path>` (the allowlisted hub API).
 
-    `complete(system, user, max_tokens)` asks MicroHarness's model and returns `(text, model_label)`.
+    `complete(system, user, max_tokens, private)` asks MicroHarness's model (*private*: only if it is a private one) and
+    returns `(text, model_label)`.
     """
-    router = APIRouter(tags=["context-kernel"])
+
+    def chat_access(request: Request) -> None:
+        """The routes of a chat: as in `/api/agent`, an account that isn't an administrator reaches only its own."""
+        account, session_id = platform_account(request.scope), request.path_params.get("session_id")
+        if session_owner is None or account is None or session_id is None:
+            return
+        if not account or session_owner(session_id) != account:
+            raise HTTPException(status_code=404, detail="Chat no encontrado")
+
+    router = APIRouter(tags=["context-kernel"], dependencies=[Depends(chat_access)])
 
     def projects_file() -> str:
         return chat_projects_file(dict(os.environ if env is None else env))
@@ -581,6 +619,18 @@ def create_ck_hub_router(
                 raise RuntimeError(f"el hub respondió {res.status_code}")
             data = res.json()
         return list(data.get("items") or data.get("projects") or [])
+
+    async def nda_refusal(request: Request, projects: list[str]) -> str | None:
+        """Why this account can't use *projects*: one of them is confidential and it isn't marked NDA. Fail closed: a
+        project the hub doesn't know, or doesn't say it isn't confidential, counts."""
+        if not projects or sees_confidential_projects(request.scope):
+            return None
+        await hub.ensure()
+        try:
+            open_ones = {p.get("project_id") for p in await hub_projects() if p.get("confidential") is False}
+        except Exception as exc:  # noqa: BLE001
+            return f"No se pudo comprobar si el proyecto es confidencial (NDA): {type(exc).__name__}."
+        return None if open_ones.issuperset(projects) else NDA_PROJECT_ERROR
 
     @router.get("/info")
     async def info(request: Request) -> JSONResponse:
@@ -604,6 +654,7 @@ def create_ck_hub_router(
         allowed = platform_projects(request.scope)
         if allowed is not None:
             projects = [p for p in projects if p in allowed]
+        projects = [p for p in projects if not await nda_refusal(request, [p])]
         return _json(200, {"session_id": session_id, "projects": projects})
 
     @router.put("/chat-projects/{session_id}")
@@ -620,6 +671,9 @@ def create_ck_hub_router(
             not_yours = [p for p in projects if p not in allowed]
             if not_yours:
                 return _json(403, {"error": NOT_YOURS_ERROR, "projects": not_yours})
+        nda = await nda_refusal(request, projects)
+        if nda:
+            return _json(403, {"error": nda, "projects": projects})
         refused: list[str] = []
         # Only projects the hub knows (best effort: with the hub down, the ids are kept as given and the engine still
         # refuses a confidential project to a session that isn't confidential).
@@ -695,7 +749,8 @@ def create_ck_hub_router(
             return _json(res.status_code, {"error": context.get("error") or f"El hub respondió {res.status_code}"})
         prompt = build_spec_prompt(context, body)
         try:
-            text, model = await complete(prompt["system"], prompt["input"], DRAFT_MAX_OUTPUT_TOKENS)
+            private = platform_nda(request.scope)
+            text, model = await complete(prompt["system"], prompt["input"], DRAFT_MAX_OUTPUT_TOKENS, private)
         except Exception as exc:
             return _json(
                 422,
@@ -717,6 +772,9 @@ def create_ck_hub_router(
                 return _json(403, {"error": LOCAL_ONLY_ERROR})
             return _json(403, {"error": f"Ruta del hub no permitida: {method} {pathname}"})
         refused = project_refused(request, pathname)
+        match = _PROJECT_PATH.match(pathname)
+        if refused is None and match:
+            refused = await nda_refusal(request, [urllib.parse.unquote(match.group(1))])
         if refused is not None:
             return _json(403, {"error": refused})
         await hub.ensure()
@@ -737,8 +795,8 @@ def create_ck_hub_router(
             why = f" ({hub.last_error})" if hub.last_error else ""
             return _json(502, {"error": f"No se pudo contactar con el servicio del hub en {hub.hub_url}{why}: {exc}."})
         content = res.content
-        if method == "GET" and pathname == "/api/projects" and res.status_code == 200 and platform_projects(
-                request.scope) is not None:
+        if method == "GET" and pathname == "/api/projects" and res.status_code == 200 and platform_role_restricted(
+                request.scope):
             try:
                 content = json.dumps(only_allowed_projects(request, res.json()), ensure_ascii=False).encode("utf-8")
             except ValueError:
@@ -780,47 +838,116 @@ def project_for_workspace(workspace: str, projects: list[dict[str, Any]]) -> str
     return best
 
 
+def _forms(path: Any) -> set[str]:
+    """A path as written and as resolved (symlinks, junctions), to compare it with another."""
+    text = str(path or "").strip()
+    if not text:
+        return set()
+    text = os.path.expanduser(text)
+    # Each from what was written: `abspath` drops a `..` without following the symlink before it (`link/..`).
+    return {os.path.normcase(os.path.abspath(text)), os.path.normcase(os.path.realpath(text))}
+
+
+def nda_projects_of(workspace: str, projects: list[dict[str, Any]]) -> list[str]:
+    """The confidential projects whose repository, vault or index folder is *workspace*, holds it or lies inside it: from
+    the folder above an NDA repository its files are one `read` away. The engine's rule (`confidential_owner`)."""
+    ws = _forms(workspace)
+
+    def within(paths: set[str], roots: set[str]) -> bool:
+        return any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for p in paths for r in roots)
+
+    out = []
+    for project in projects:
+        if not ws or project.get("confidential") is False:
+            continue
+        index = str(project.get("index_db_path") or "").strip()
+        folders = (project.get("repo_path"), project.get("vault_path"), os.path.dirname(index) if index else "")
+        if any(roots and (within(ws, roots) or within(roots, ws)) for roots in map(_forms, folders)):
+            out.append(str(project.get("project_id") or ""))
+    return out
+
+
+def projects_on_disk(files: list[Path]) -> Optional[list[dict[str, Any]]]:
+    """The projects of the registries in *files* (`hub.db`), opened read only as the engine does; None if one can't
+    be read. A record from before `confidential` existed is a normal project, as the hub and the engine take it."""
+    projects: list[dict[str, Any]] = []
+    for db in {path.resolve() for path in files}:
+        posix = "/" + db.as_posix() if db.drive[1:2] == ":" else db.as_posix()  # D:/x → /D:/x; //server/x stays
+        uri = "file://" + urllib.parse.quote(posix, safe="/:") + "?mode=ro"
+        try:
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
+                rows = conn.execute("SELECT record_json FROM projects")
+                projects += [{"confidential": False, **json.loads(row[0])} for row in rows]
+        except (sqlite3.Error, OSError, ValueError, TypeError):  # also one without its table: the hub creates it when it starts
+            return None
+    return projects
+
+
+#: What `SessionProjects.nda` answers when there is a registry of projects but it can't be read: any chat may be NDA.
+REGISTRY_UNREADABLE = "(registro de proyectos de Context Kernel ilegible)"
+
+
 class SessionProjects:
     """Which Context Kernel project a chat works on, for OmniLLm's usage ledger (`X-OmniLLm-Project`): the one chosen
     in the chat when it is just one, else the project whose repository holds its workspace. The hub's project list is
-    kept `TTL_S` seconds; with the hub down there is no project, never an error."""
+    kept `TTL_S` seconds; with the hub down, the last one read is used."""
 
     TTL_S = 60.0
+    RETRY_S = 5.0  # a hub that didn't answer is asked again soon
 
     def __init__(self, hub: "HubService", projects_file: Callable[[], str]) -> None:
         self.hub = hub
         self.projects_file = projects_file
-        self._cache: tuple[float, Optional[list[dict[str, Any]]]] = (0.0, [])
+        self._last: Optional[list[dict[str, Any]]] = None
+        self._again = float("-inf")  # when to ask the hub again (`time.monotonic`)
 
     async def _read(self) -> Optional[list[dict[str, Any]]]:
-        """The hub's projects, or None when it can't be read (kept `TTL_S` seconds either way)."""
-        stamp, items = self._cache
-        if time.monotonic() - stamp < self.TTL_S:
-            return items
+        """The hub's projects, or those of its registry on this disk when it doesn't answer (down, slow, another
+        token); None when neither could ever be read."""
+        if time.monotonic() < self._again:
+            return self._last
         read: Optional[list[dict[str, Any]]]
         try:
-            async with self.hub.client(timeout=3.0) as c:
+            async with self.hub.client(timeout=2.0) as c:
                 res = await c.get("/api/projects")
             data = res.json() if res.status_code < 400 else None
-            read = list(data.get("items") or data.get("projects") or []) if isinstance(data, dict) else None
+            found = data.get("items", data.get("projects")) if isinstance(data, dict) else None
+            read = found if isinstance(found, list) else None  # without a list it isn't the hub: another service answered
+            if read and not all(isinstance(p, dict) and p.get("project_id") for p in read):  # nor with a list of its own
+                read = None
         except Exception:  # noqa: BLE001 - no hub
             read = None
-        self._cache = (time.monotonic(), read)
-        return read
+        # An empty list may also be another service's: the registry on this disk, if any, has the last word.
+        files = [] if read else [db for db in self.hub.registry_files() if db.exists()]
+        if files:
+            read = await asyncio.to_thread(projects_on_disk, files)
+        if read is not None:
+            self._last = read
+        self._again = time.monotonic() + (self.RETRY_S if read is None and files else self.TTL_S)
+        return self._last
 
     async def _projects(self) -> list[dict[str, Any]]:
         return await self._read() or []
 
     async def nda(self, session_id: str, workspace: str) -> list[str]:
-        """The confidential (NDA) projects among those this chat consults: its workspace's and the ones chosen in it.
-        With the hub unreadable the chosen ones count as NDA (fail closed)."""
+        """The confidential (NDA) projects among those this chat consults: the ones its workspace is in, holds or shares
+        a folder with, and the ones chosen in it. Fail closed: with a registry that can't be read, any chat counts."""
         chosen = selection_of(self.projects_file(), session_id) if SESSION_ID.match(session_id or "") else []
         items = await self._read()
         if items is None:
-            return sorted(set(chosen))
+            # What was chosen counts too, but nobody knows whether it is NDA: it doesn't mark the chat (`turn_nda`).
+            unreadable = [REGISTRY_UNREADABLE] if chosen or any(db.exists() for db in self.hub.registry_files()) else []
+            return sorted({*chosen, *unreadable})
         by_id = {str(p.get("project_id")): p for p in items if isinstance(p, dict)}
-        ids = set(chosen) | {project_for_workspace(workspace, items)}
-        return sorted(i for i in ids if i in by_id and by_id[i].get("confidential") is not False)
+        ids = {i for i in chosen if i in by_id and by_id[i].get("confidential") is not False}
+        return sorted(ids | set(nda_projects_of(workspace, list(by_id.values()))))
+
+    async def of_folder(self, folder: str) -> str:
+        """The project whose repository holds *folder*, "" if none; `REGISTRY_UNREADABLE` when it can't be known."""
+        items = await self._read()
+        if items is None and any(db.exists() for db in self.hub.registry_files()):
+            return REGISTRY_UNREADABLE
+        return project_for_workspace(folder, items or [])
 
     async def resolve(self, session_id: str, workspace: str) -> str:
         chosen = selection_of(self.projects_file(), session_id) if SESSION_ID.match(session_id or "") else []
@@ -841,6 +968,15 @@ def confidential_checker(get_config: Callable[[], Any], get_endpoint: Callable[[
         return is_verified_confidential_session(bool(getattr(cfg, "ck_confidential", False)), endpoint)
 
     return check
+
+
+def guard_nda_projects(harness: Any) -> None:
+    """The NDA rule of the web chats for the modes without one (console, headless): it reads the hub's registry, without
+    starting the hub."""
+    cfg = harness.get_config()
+    hub = HubService(os.environ.get("CK_HUB_URL") or cfg.ck_hub_url or DEFAULT_HUB_URL,
+                     cfg.ck_repo_dir or os.environ.get("CK_REPO_DIR", ""), autostart=False)
+    harness.nda_resolver = SessionProjects(hub, lambda: chat_projects_file(dict(os.environ))).nda
 
 
 def create_context_kernel_router(harness: Any, endpoint_provider: Callable[[], Any]) -> tuple[APIRouter, HubService]:
@@ -874,10 +1010,16 @@ def create_context_kernel_router(harness: Any, endpoint_provider: Callable[[], A
         # A confidential session's requests to OmniLLm's router carry `X-OmniLLm-Confidencial: 1` (spec drafts too).
         return harness.session_endpoint(harness.resolve_endpoint(endpoint_provider()), harness.get_config())
 
-    async def complete(system: str, user: str, max_tokens: int) -> tuple[str, str]:
+    async def complete(system: str, user: str, max_tokens: int, private: bool = False) -> tuple[str, str]:
         ep = resolved()
         if not ep.ready or not ep.base_url:
             raise RuntimeError(ep.reason or "no hay un modelo configurado")
+        if private:
+            models, _ = await harness.nda_models(ep)
+            ep_private = await harness.private_endpoint(ep) if ep.model in {m["id"] for m in models} else None
+            if ep_private is None:
+                raise RuntimeError(f"[confidencial] tu cuenta está marcada NDA y «{ep.model}» no es un modelo privado")
+            ep = ep_private
         text = await harness.complete_text(ep, system, user, max_tokens=max_tokens, temperature=0.2, timeout=180.0)
         return text, f"{ep.provider_name}/{ep.model}"
 
@@ -885,14 +1027,20 @@ def create_context_kernel_router(harness: Any, endpoint_provider: Callable[[], A
         sess = harness.sessions.get_session(session_id)
         return (sess.workspace or None) if sess else None
 
+    def owner_of(session_id: str) -> str:
+        sess = harness.sessions.get_session(session_id)
+        return sess.owner if sess else ""
+
     session_projects = SessionProjects(hub, lambda: chat_projects_file(dict(os.environ)))
     harness.project_resolver = session_projects.resolve
     harness.nda_resolver = session_projects.nda
+    harness.folder_project = session_projects.of_folder
 
     router = create_ck_hub_router(
         hub,
         is_confidential=confidential_checker(harness.get_config, resolved),
         complete=complete,
         session_workspace=workspace_of,
+        session_owner=owner_of,
     )
     return router, hub

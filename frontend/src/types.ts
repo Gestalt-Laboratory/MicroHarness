@@ -406,6 +406,7 @@ export interface PermissionRequestEvent {
   scope_key: string
   summary: string
   created_at: number
+  every_time?: boolean // an approval «for this session» wouldn't count: it is asked every time
 }
 
 export interface SkillEntry {

@@ -16,7 +16,8 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from micro_harness.ck_hub import create_context_kernel_router
+from micro_harness.ck_hub import create_context_kernel_router, guard_nda_projects
+from micro_harness.command_env import hide_environ
 from micro_harness.engine import AgentHarness, EndpointInfo
 from micro_harness.local_only import (
     MICROHARNESS_LAN_TOKEN_COOKIE,
@@ -77,6 +78,7 @@ LAN_RESTRICTED_PREFIXES: tuple[str, ...] = (
     "PUT /api/agent/skills",
     "DELETE /api/agent/skills",
     "POST /api/updates",
+    "PUT /api/updates",
 )
 
 
@@ -119,7 +121,9 @@ def build_standalone_app(
             await harness.close()
             await updater.stop()
 
-    app = FastAPI(title="MicroHarness Standalone", version=MH_APP_VERSION, lifespan=lifespan)
+    # No /docs nor /redoc: they run a script from a CDN in this origin, which can do whatever the UI can.
+    app = FastAPI(title="MicroHarness Standalone", version=MH_APP_VERSION, lifespan=lifespan,
+                  docs_url=None, redoc_url=None, openapi_url=None)
     # No CORS: the UI is served from the same origin (in development, through Vite's proxy).
     # Extra hosts to open it from another machine: MICROHARNESS_ALLOWED_HOSTS=my-pc.local,192.168.1.20
     app.add_middleware(
@@ -275,6 +279,7 @@ async def run_interactive_cli(
     api_key: str,
 ) -> None:
     harness = AgentHarness(agent_dir=agent_dir, default_workspace=workspace)
+    guard_nda_projects(harness)
     ep = EndpointInfo(base_url=base_url, model=model, api_key=api_key, engine="standalone", ready=True)
     session = harness.sessions.create_session(title="CLI Session", workspace=str(workspace))
 
@@ -368,7 +373,7 @@ async def run_interactive_cli(
                     print(f"\n[ERROR] {ev.get('error')}\n", flush=True)
             print("\n")
     finally:
-        await harness.close()
+        await harness.close(keep_leftovers=True)
 
 
 def ensure_lan_token_for_host(host: str) -> str:
@@ -388,6 +393,7 @@ def ensure_lan_token_for_host(host: str) -> str:
 
 
 def main() -> None:
+    hide_environ()  # the commands of the agent are its children: they would read its tokens from /proc
     if "--headless" in sys.argv[1:]:
         # One turn without UI, JSON lines on stdout (micro_harness/headless.py; `--headless --help` lists its options).
         from micro_harness.headless import main as headless_main
@@ -451,7 +457,8 @@ def main() -> None:
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,
         )
-        uvicorn.run(app, host=args.host, port=args.port, **uv_kwargs)
+        # An open turn doesn't keep the server up: it is cancelled, and its command with it, before whoever stops us kills.
+        uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=2, **uv_kwargs)
     else:
         asyncio.run(run_interactive_cli(agent_dir, workspace, args.base_url, args.model, args.api_key))
 

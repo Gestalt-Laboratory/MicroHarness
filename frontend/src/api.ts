@@ -337,7 +337,8 @@ export const api = {
     })
   },
 
-  agentBrowserState: () => request<BrowserState>('/api/agent/browser/state'),
+  agentBrowserState: (sessionId = '') =>
+    request<BrowserState>(`/api/agent/browser/state${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`),
   agentBrowserAction: (body: Record<string, unknown>) =>
     request<{ ok: boolean; output: string; screenshot_url: string; state: BrowserState }>('/api/agent/browser/action', {
       method: 'POST',

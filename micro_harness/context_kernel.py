@@ -134,6 +134,33 @@ def is_omnillm_router_endpoint(base_url: str) -> bool:
         return False
 
 
+ROUTER_OF_ANOTHER_USER = (
+    "En el puerto del router de OmniLLm de este equipo escucha un programa de otro usuario: no se le envían ni tu clave "
+    "ni la conversación. Cierra ese programa, o arranca tu OmniLLm en otro puerto y declara ese puerto en Ajustes."
+)
+_TCP_TABLES = ("/proc/net/tcp", "/proc/net/tcp6")
+_LOOPBACK_V6 = "0" * 24 + "01000000"
+
+
+def router_of_another_user(base_url: str) -> bool:
+    """Linux: whether a program of another user (root aside: it reads everything anyway) listens on the port of this
+    machine's router; it would get the key and the chats. False where the system doesn't tell (macOS, Windows)."""
+    if not is_omnillm_router_endpoint(base_url):
+        return False
+    port, uids = urllib.parse.urlsplit(base_url.strip()).port, set()
+    for table in _TCP_TABLES:
+        try:
+            rows = Path(table).read_text(encoding="ascii").splitlines()[1:]
+        except OSError:
+            continue
+        for cols in map(str.split, rows):
+            address, _, hex_port = cols[1].rpartition(":")
+            here = not address.strip("0") or address == _LOOPBACK_V6 or address.endswith("7F")  # any address, or 127.*
+            if cols[3] == "0A" and int(hex_port, 16) == port and here:  # 0A: listening
+                uids.add(int(cols[7]))
+    return bool(uids) and not uids <= {0, os.getuid()}
+
+
 # OmniLLm's router on another company machine (a server): only one the user declared in the settings
 # (`omnillm_remote_routers`, changed only from this machine), on a private address, and only once it confirms that the
 # session's key is one of its NDA clients — the router then sends that key only to private backends, whatever the
@@ -244,7 +271,9 @@ async def verify_remote_router(endpoint: Any, *, transport: Optional[httpx.Async
     if not await _resolves_privately(origin[1], origin[2]):
         return False
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), transport=transport, follow_redirects=False) as http:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(5.0), transport=transport, follow_redirects=False, trust_env=False
+        ) as http:
             resp = await http.get(_client_url(base_url), headers={"Authorization": f"Bearer {api_key}"})
         data = resp.json() if resp.status_code == 200 else {}
     except (httpx.HTTPError, ValueError):
@@ -265,6 +294,18 @@ def with_confidential_header(endpoint: Any) -> Any:
         return endpoint
     headers[CONFIDENTIAL_HEADER] = "1"
     return dataclasses.replace(endpoint, extra_headers=headers)
+
+
+def uses_env_proxy(endpoint: Any) -> bool:
+    """Whether requests to *endpoint* may go through `HTTP_PROXY`/`ALL_PROXY`: never to this machine, a private address
+    or a declared router (httpx sends even `http://127.0.0.1` to the proxy, so another machine read «local» chats)."""
+    base_url = str(getattr(endpoint, "base_url", endpoint) or "")
+    if is_loopback_endpoint(base_url) or is_remote_router_endpoint(base_url):
+        return False
+    try:
+        return not _private_ip(ipaddress.ip_address(urllib.parse.urlsplit(base_url).hostname or ""))
+    except ValueError:
+        return True  # a name: a cloud provider, maybe reachable only through the company's proxy
 
 
 def is_router_endpoint(base_url: str) -> bool:
@@ -313,7 +354,9 @@ async def router_injects_context(
     if hit is None or hit[0] < time.monotonic():
         projects: frozenset[str] = frozenset()
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(3.0), transport=transport, follow_redirects=False) as http:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(3.0), transport=transport, follow_redirects=False, trust_env=False
+            ) as http:
                 resp = await http.get(_client_url(base_url), headers={"Authorization": f"Bearer {api_key}"})
             data = resp.json() if resp.status_code == 200 else {}
             if isinstance(data, dict) and data.get("object") == "omnillm.client":
@@ -352,11 +395,13 @@ def is_verified_confidential_session(ck_confidential: bool, endpoint: Any) -> bo
     return bool(ck_confidential and is_verified_confidential_endpoint(endpoint))
 
 
-def confidential_session_refusal(provider_name: str = "") -> str:
-    """The error for a session holding NDA material whose current model isn't a verified local one."""
+def confidential_session_refusal(provider_name: str = "", *, holds: bool = True) -> str:
+    """The error for a session holding NDA material (or, if not *holds*, one that may receive it: «Sesión confidencial»
+    is ticked) whose current model isn't a verified local one."""
     who = f" ({provider_name})" if provider_name else ""
+    why = "Esta sesión contiene material confidencial (NDA)" if holds else "«Sesión confidencial» está activada"
     return (
-        f"{CONFIDENTIAL_MARK} Esta sesión contiene material confidencial (NDA) de Context Kernel y el modelo actual"
+        f"{CONFIDENTIAL_MARK} {why} y el modelo actual"
         f"{who} no es un modelo local verificado: no se le envía el historial. Vuelve a un modelo local verificado "
         "(«Sesión confidencial» activada y un motor local declarado como tal o el router de OmniLLm) o empieza una "
         "sesión nueva."
@@ -536,6 +581,7 @@ class ContextKernelBridge:
                 timeout=_TIMEOUT,
                 transport=self._transport,
                 follow_redirects=False,
+                trust_env=False,
             ) as http:
                 init_resp = await http.post(
                     clean_url,
@@ -714,6 +760,7 @@ class ContextKernelBridge:
                 timeout=httpx.Timeout(3.0),
                 transport=self._transport,
                 follow_redirects=False,
+                trust_env=False,
             ) as http:
                 resp = await http.get(f"{base}/api/projects", headers={"Accept": "application/json"})
                 if resp.status_code >= 400:
@@ -759,6 +806,7 @@ class ContextKernelBridge:
                 timeout=_TIMEOUT,
                 transport=self._transport,
                 follow_redirects=False,
+                trust_env=False,
             ) as http:
                 resp = await http.post(url, json=payload, headers={"Accept": "application/json"})
         except httpx.HTTPError as exc:
@@ -799,6 +847,7 @@ class ContextKernelBridge:
                 timeout=_TIMEOUT,
                 transport=self._transport,
                 follow_redirects=False,
+                trust_env=False,
             ) as http:
                 resp = await http.post(url, json=payload, headers={"Accept": "application/json"})
         except httpx.HTTPError as exc:

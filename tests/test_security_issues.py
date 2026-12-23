@@ -12,10 +12,12 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from micro_harness import AgentHarness, EndpointInfo, MCPServerConfig
-from micro_harness.__main__ import build_standalone_app
+from micro_harness.__main__ import LAN_RESTRICTED_PREFIXES, build_standalone_app
+from micro_harness.local_only import _restricted
 from micro_harness.tools import execute_core_tool
 from micro_harness.updater import UpdateManager, compute_file_sha256
 
@@ -396,6 +398,22 @@ def test_workflow_actions_pinned_and_no_clobber():
     assert len(uses_refs) >= 10
     for ref in uses_refs:
         assert re.match(r"^[^@]+@[0-9a-f]{40}$", ref), f"Action not pinned to 40-char SHA: {ref}"
+
+
+def test_workflow_builds_read_only_and_never_publishes_unsigned():
+    wf = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / ".github" / "workflows" / "build-installers.yml").read_text(encoding="utf-8")
+    )
+    jobs = wf["jobs"]
+    assert wf["permissions"] == {"contents": "read"}  # the jobs that run the repository's code can't write to it
+    assert [name for name, job in jobs.items() if "permissions" in job] == ["release"]
+    assert all(jobs[name]["needs"] == ["audit"] for name in jobs if name.startswith("build-"))
+    release = jobs["release"]
+    assert release["environment"] == "release"
+    sign, publish = (next(s["run"] for s in release["steps"] if s.get("name", "").startswith(n)) for n in ("Generate", "Publish"))
+    missing_key = sign.index('if [ -z "${RELEASE_ED25519_PRIVATE_KEY:-}" ]')
+    assert "exit 1" in sign[missing_key : sign.index("sha256sum")]
+    assert "artifacts/SHA256SUMS.sig" in publish
 
 
 @pytest.mark.anyio
@@ -807,3 +825,47 @@ async def test_issue22_grep_blocks_hard_links_and_outside_symlinks(tmp_path: Pat
         ok_sym, out_sym = await execute_core_tool(ws, "grep", {"pattern": "TOKEN", "path": "sym_out.txt"})
         assert ok_sym is False
         assert "supersecreto_fuera" not in out_sym
+
+
+# What an authenticated person who isn't an administrator (another machine on the LAN, a Plataforma account) may change:
+# their own chats and what they upload, plus the hub's proxy, which has its own list of local-only routes.
+CHANGES_FOR_EVERYONE = {
+    "POST /api/agent/approvals/{approval_id}",
+    "POST /api/agent/browser/action",
+    "POST /api/agent/permissions/{request_id}/respond",
+    "POST /api/agent/sessions",
+    "DELETE /api/agent/sessions/{session_id}",
+    "PATCH /api/agent/sessions/{session_id}",
+    "POST /api/agent/sessions/{session_id}/abort",
+    "POST /api/agent/sessions/{session_id}/compact",
+    "PUT /api/agent/sessions/{session_id}/model",
+    "DELETE /api/agent/sessions/{session_id}/permissions",
+    "POST /api/agent/sessions/{session_id}/run",
+    "POST /api/agent/uploads",
+    "PUT /api/ck/chat-projects/{session_id}",
+    "PUT /api/ck/chat-specs/{session_id}",
+    "DELETE /api/ck/hub/{path}",
+    "POST /api/ck/hub/{path}",
+    "PUT /api/ck/hub/{path}",
+}
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate Operation ID")
+def test_every_route_that_changes_something_is_restricted_or_listed(tmp_path: Path):
+    """A new administrative route has to go in `LAN_RESTRICTED_PREFIXES` or, on purpose, in the list above:
+    `PUT /api/updates/preferences` was in neither, and anyone on the LAN could turn on unattended updates."""
+    app = build_standalone_app(tmp_path / "agent", tmp_path)
+    changes = {(m.upper(), path) for path, ops in app.openapi()["paths"].items() for m in ops if m != "get"}
+    assert ("PUT", "/api/updates/preferences") in changes
+    open_to_all = {
+        f"{method} {path}" for method, path in changes
+        if not any(_restricted(rule, method, path) for rule in LAN_RESTRICTED_PREFIXES)
+    }
+    assert open_to_all == CHANGES_FOR_EVERYONE
+
+
+def test_no_api_docs_pages_with_scripts_from_a_cdn(tmp_path: Path):
+    app = build_standalone_app(tmp_path / "agent", tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1:7862") as client:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            assert "cdn." not in client.get(path).text and app.openapi_url is None

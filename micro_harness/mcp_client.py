@@ -20,7 +20,7 @@ from typing import Any, Literal, Mapping, Optional
 import httpx
 from pydantic import BaseModel, Field
 
-from micro_harness.context_kernel import CONFIDENTIAL_MARK, env_is_confidential
+from micro_harness.context_kernel import CONFIDENTIAL_MARK, env_is_confidential, uses_env_proxy
 from micro_harness.local_only import is_loopback_host
 from micro_harness.secrets import (
     CLEAR_SECRET_SENTINEL,
@@ -454,7 +454,7 @@ async def _http_exchange(
     if params is not None:
         req["params"] = params
 
-    async with httpx.AsyncClient(timeout=effective_timeout(server)) as client:
+    async with httpx.AsyncClient(timeout=effective_timeout(server), trust_env=uses_env_proxy(url)) as client:
         cached = session.get(key) if session is not None else None
         call_headers = cached if isinstance(cached, dict) else await _http_initialize(client, url, headers)
         r = await client.post(url, json=req, headers=call_headers)

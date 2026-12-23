@@ -54,6 +54,10 @@ async def test_browser_actions_with_mocked_cdp(monkeypatch, tmp_path: Path):
     async def fake_cdp(method: str, params: dict[str, Any] | None = None, timeout: float = 20.0):
         p = params or {}
         calls.append((method, p))
+        if method == "Target.createBrowserContext":
+            return {"browserContextId": "ctx-1"}
+        if method == "Target.createTarget":
+            return {"targetId": "t1"}
         if method == "Runtime.evaluate":
             expr = p.get("expression", "")
             if "MAX_ITEMS" in expr:
@@ -92,6 +96,7 @@ async def test_browser_actions_with_mocked_cdp(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(mgr, "_ensure_browser", fake_ensure)
     monkeypatch.setattr(mgr, "_refresh_tabs", fake_refresh_tabs)
     monkeypatch.setattr(mgr, "_cdp", fake_cdp)
+    monkeypatch.setattr(mgr, "_browser_cdp", fake_cdp)
     monkeypatch.setattr(mgr, "_close_internal", fake_close_internal)
     monkeypatch.setattr(
         "micro_harness.browser.socket.getaddrinfo",

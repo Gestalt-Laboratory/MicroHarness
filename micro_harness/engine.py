@@ -27,6 +27,8 @@ from micro_harness.context_kernel import (
     confidential_lock_denial,
     confidential_session_refusal,
     has_confidential_mark,
+    ROUTER_OF_ANOTHER_USER,
+    router_of_another_user,
     is_loopback_endpoint,
     is_omnillm_router_endpoint,
     is_remote_router_endpoint,
@@ -35,10 +37,13 @@ from micro_harness.context_kernel import (
     with_project_header,
     router_injects_context,
     server_context_notes,
+    uses_env_proxy,
 )
 from micro_harness.extensions import HarnessExtension
 from micro_harness.mcp_client import MCPManager, mcp_confidential_refusal
 from micro_harness.permissions import (
+    GUARDED_SCOPE,
+    NEVER_SESSION_ALLOW_SCOPES,
     PermissionDecision,
     PermissionManager,
     PermissionMode,
@@ -56,12 +61,52 @@ from micro_harness.secrets import (
 )
 from micro_harness.sessions import AgentSession, SessionStore, stamp_message
 from micro_harness.skills import SKILL_TOOL_SCHEMA, SkillStore, execute_skill_tool
+from micro_harness.strict.handoff import DEFAULT_BRIDGE_STATE_FILE
+from micro_harness.strict.kag import NO_PROJECT_MARK
 from micro_harness.strict.service import StrictConfig, StrictHarness, mcp_tool_prefix
+from micro_harness.strict.standards import DEFAULT_STANDARDS_FILE
 from micro_harness.strict.verification import CheckCommandHook, VerificationCheck
-from micro_harness.tools import CORE_TOOL_NAMES, CORE_TOOL_SCHEMAS, describe_tools, execute_core_tool
+from micro_harness.tools import (
+    CORE_TOOL_NAMES,
+    CORE_TOOL_SCHEMAS,
+    PRIVATE_DIRS,
+    describe_tools,
+    execute_core_tool,
+    guarded_access,
+    stop_leftovers,
+)
 
 
 log = logging.getLogger(__name__)
+
+ROUTER_WITHOUT_NDA_KEY = (
+    "[confidencial] Este chat alcanza material NDA y el router de OmniLLm del otro equipo no ha confirmado que tu clave "
+    "sea NDA (o su dirección no es privada): no se le envía nada. Pide una clave NDA o usa el router de este equipo."
+)
+
+# What `turn_nda` calls a chat an account marked NDA wrote in: it isn't a project.
+NDA_ACCOUNT = "(cuenta marcada NDA)"
+# …and one whose earlier turns reached an NDA project that it no longer reaches (`AgentSession.nda_history`).
+NDA_HISTORY = "(su historial tiene material NDA)"
+# What `session_nda` answers when nobody could say.
+NDA_UNKNOWN = "(no se pudo comprobar)"
+
+
+def is_nda_precaution(name: str) -> bool:
+    """Whether what an `nda_resolver` answered isn't a project but a doubt: a whole text in brackets (`NDA_UNKNOWN`,
+    `ck_hub.REGISTRY_UNREADABLE`) or one whose reason, the brackets at its end, says «por precaución» (the Asesor's; not
+    the title before them, which a person wrote). The turn is as private as with a project, but the doubt doesn't mark
+    the chat: once it is cleared, a normal chat goes on with any model."""
+    return name.endswith(")") and (name.startswith("(") or "por precaución" in name.rpartition("(")[2])
+
+
+# What an NDA turn gets instead of the normal Context Kernel engine. Not marked `[confidencial]`: that would lock a chat
+# that works with its private model; to the strict mode it is a turn without a project's context.
+ENGINE_WITHHELD = (
+    f"{NO_PROJECT_MARK} Este chat alcanza material NDA y su texto no se manda al motor normal de Context Kernel, cuyos "
+    "embeddings pueden ser de la nube: sigue sin él, con lo que puedas leer en el workspace. Para consultar el motor hace "
+    "falta «Sesión confidencial» con un motor confidencial."
+)
 
 # A second turn of a conversation while one is running is refused (one turn at a time per session).
 TURN_IN_PROGRESS = "Ya hay un turno en marcha en esta conversación"
@@ -300,6 +345,7 @@ class AgentHarness:
         prompt_defaults: Optional[dict[str, str]] = None,
     ) -> None:
         self.agent_dir = ensure_private_dir(agent_dir)
+        PRIVATE_DIRS.add(Path(self.agent_dir).resolve())
         # A product built on this engine (`extensions.py`): its tools, prompt and strict mode per session.
         self.extensions: list[HarnessExtension] = list(extensions)
         self.config_file = self.agent_dir / "config.json"
@@ -336,7 +382,12 @@ class AgentHarness:
         self._strict_key: Optional[str] = None
         # Which Context Kernel project a session works on (`ck_hub.SessionProjects`), for OmniLLm's usage ledger.
         self.project_resolver: Optional[Callable[[str, str], Awaitable[str]]] = None
-        # The confidential (NDA) projects a chat consults (`ck_hub.SessionProjects.nda`): only private models for it.
+        # The project whose repository holds a folder ("" none): what an account limited to some projects can open.
+        self.folder_project: Optional[Callable[[str], Awaitable[str]]] = None
+        # Process groups with what the agent's commands left in the background: they end with the service (`close`).
+        self._leftovers: set[int] = set()
+        # The confidential (NDA) projects a chat consults (`ck_hub.SessionProjects.nda`): only private models for it, and
+        # for good once a turn runs with one (`AgentSession.nda_history`), unless it is a doubt (`is_nda_precaution`).
         self.nda_resolver: Optional[Callable[[str, str], Awaitable[list[str]]]] = None
 
     def extension_for(self, tool: str) -> Optional[HarnessExtension]:
@@ -548,14 +599,54 @@ class AgentHarness:
             return dataclasses.replace(ep, model=session.chosen_model)
         return ep
 
+    def turn_folder(self, session: AgentSession, cfg: AgentConfig, override: Optional[str] = None) -> str:
+        """The folder a turn works in: *override*, the chat's or the agent's (a blank one is none: every check must look
+        at the folder the turn will use)."""
+        folders = (override, session.workspace, cfg.workspace_dir, self.default_workspace)
+        return next((f.strip() for f in folders if f and f.strip()), "")
+
     async def session_nda(self, session_id: str, workspace: str) -> list[str]:
         """The NDA projects this chat consults ([] without a resolver, or if it doesn't answer in time)."""
         if self.nda_resolver is None:
             return []
         try:
-            return list(await asyncio.wait_for(self.nda_resolver(session_id, workspace), timeout=3.0))
-        except Exception:  # noqa: BLE001 - the router and the engine still refuse NDA material elsewhere
-            return []
+            return list(await asyncio.wait_for(self.nda_resolver(session_id, workspace), timeout=5.0))
+        except Exception:  # noqa: BLE001 - fail closed: `read` and `bash` don't go through the router or the engine
+            return [NDA_UNKNOWN]
+
+    @staticmethod
+    async def private_endpoint(ep: EndpointInfo) -> Optional[EndpointInfo]:
+        """The endpoint of a turn with NDA material: OmniLLm's router gets `X-OmniLLm-Confidencial: 1` and decides again
+        on every request, not only when the turn starts. None: a router on another machine that didn't confirm an NDA key."""
+        ep = with_confidential_header(ep)
+        if is_remote_router_endpoint(ep.base_url) and not await verify_remote_router(ep):
+            return None
+        return ep
+
+    async def turn_nda(self, session_id: str, workspace: str, cfg: AgentConfig) -> list[str]:
+        """The NDA projects a turn reaches: those of its folder, of the chat's own (the history comes from there) and of
+        what the chat consults, and those of the extra folders its tools read without asking (`allowed_paths`); also
+        `NDA_ACCOUNT` if an account marked NDA wrote in the chat, and `NDA_HISTORY` if an earlier turn reached one."""
+        return (await self._nda_reach(self.sessions.get_session(session_id), session_id, workspace, cfg))[0]
+
+    async def _nda_reach(
+        self, session: Optional[AgentSession], session_id: str, workspace: str, cfg: AgentConfig
+    ) -> tuple[list[str], bool, list[str]]:
+        """What `turn_nda` answers; whether an NDA project is among it, so the turn marks the chat; and the folders nobody
+        could say anything of, for the next turn to ask again."""
+        found: list[str] = [NDA_ACCOUNT] if session is not None and session.nda_account else []
+        own = [session.workspace, *session.nda_unchecked] if session is not None else []
+        reached, doubtful = False, []
+        for folder in dict.fromkeys(f.strip() for f in (workspace, *own, *cfg.allowed_paths) if f.strip()) or [""]:
+            names = await self.session_nda(session_id, folder)
+            if any(is_nda_precaution(n) for n in names):  # with a doubt in it, the rest of the answer isn't known either
+                doubtful.append(folder)
+            elif names:
+                reached = True
+            found += [n for n in names if n not in found]
+        if not found and session is not None and session.nda_history:
+            found.append(NDA_HISTORY)
+        return found, reached, doubtful
 
     async def _list_models(self, ep: EndpointInfo) -> tuple[list[dict[str, Any]], str]:
         """What `ep` lists (`GET …/models`): [{id, backend, privacy}], or an error."""
@@ -569,7 +660,7 @@ class AgentHarness:
         if ep.api_key:
             headers["Authorization"] = f"Bearer {ep.api_key}"
         try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=uses_env_proxy(ep)) as client:
                 resp = await client.get(url, headers=headers)
             data = resp.json() if resp.status_code == 200 else {}
         except (httpx.HTTPError, ValueError) as exc:
@@ -608,7 +699,7 @@ class AgentHarness:
             raise ValueError(f"Sesión no encontrada: {session_id}")
         cfg = self.get_config()
         ep = self.session_endpoint(self.resolve_endpoint(base_endpoint), cfg, session)
-        nda = await self.session_nda(session_id, session.workspace or "")
+        nda = await self.turn_nda(session_id, self.turn_folder(session, cfg), cfg)
         out: dict[str, Any] = {
             "chosen": session.chosen_model, "default": ep.model, "provider": ep.provider_name, "models": [],
             "error": "", "nda": nda,
@@ -620,12 +711,21 @@ class AgentHarness:
             out["models"], out["error"] = await self._list_models(ep)
         return out
 
-    async def check_session_model(self, session_id: str, base_endpoint: EndpointInfo, model: str) -> str:
-        """"" if this chat may use `model` ("" = the agent's); else why not (an NDA chat: only private models)."""
+    async def check_session_model(
+        self, session_id: str, base_endpoint: EndpointInfo, model: str, workspace: str = ""
+    ) -> str:
+        """"" if this chat may use `model` ("" = the agent's); else why not (an NDA chat: only private models).
+        `workspace`: the turn's, when it isn't the chat's own; a chat without one works in the agent's."""
         session = self.sessions.get_session(session_id)
         if session is None:
             return "Sesión no encontrada"
-        nda = await self.session_nda(session_id, session.workspace or "")
+        cfg = self.get_config()
+        folder = self.turn_folder(session, cfg, workspace)
+        return await self._nda_model_refusal(await self.turn_nda(session_id, folder, cfg), folder, base_endpoint, model)
+
+    async def _nda_model_refusal(self, nda: list[str], folder: str, base_endpoint: EndpointInfo, model: str) -> str:
+        """`check_session_model` with what the turn reaches (`nda`) already known: whoever runs or compacts with that
+        answer must decide everything with the same one."""
         if not nda:
             return ""
         ep = self.resolve_endpoint(base_endpoint)
@@ -634,9 +734,11 @@ class AgentHarness:
         if effective in {m["id"] for m in allowed}:
             return ""
         return (
-            f"[confidencial] {', '.join(nda)} es un proyecto NDA: este chat sólo puede usar modelos privados (los "
-            f"del router de OmniLLm que no salen de los equipos de la compañía), no «{effective}». Elige uno en el "
-            "selector de modelo."
+            f"[confidencial] Este chat alcanza material NDA ({', '.join(nda)}): por el proyecto elegido, por su carpeta "
+            f"«{folder}», que está dentro de la de ese proyecto o la contiene, por las carpetas adicionales de "
+            f"Ajustes, porque ha escrito en él una cuenta marcada NDA o porque un turno anterior ya lo alcanzó. Sólo "
+            f"puede usar modelos privados (los del router de OmniLLm que no salen de los equipos de la compañía), no "
+            f"«{effective}»: elige uno en el selector de modelo, o empieza un chat nuevo en otra carpeta."
         )
 
     async def session_project(self, session_id: str, workspace: str) -> str:
@@ -723,7 +825,11 @@ class AgentHarness:
             json.dumps(scrubbed.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
         )
 
-    async def close(self) -> None:
+    async def close(self, *, keep_leftovers: bool = False) -> None:
+        """The end of the service. What the agent's commands left in the background ends with it, unless
+        *keep_leftovers* (a run from the terminal: a server it was asked to start stays)."""
+        if not keep_leftovers:
+            await stop_leftovers(self._leftovers)
         await self.browser.close()
         self.mcp.close()
 
@@ -953,6 +1059,13 @@ class AgentHarness:
         return ""
 
     def resolve_endpoint(self, base_endpoint: EndpointInfo) -> EndpointInfo:
+        """The agent's endpoint; not ready while another user's program holds the port of this machine's router."""
+        ep = self._configured_endpoint(base_endpoint)
+        if ep.ready and router_of_another_user(ep.base_url):
+            return dataclasses.replace(ep, api_key="", ready=False, reason=ROUTER_OF_ANOTHER_USER)
+        return ep
+
+    def _configured_endpoint(self, base_endpoint: EndpointInfo) -> EndpointInfo:
         cfg = self.get_config()
         # Legacy manual override still honored if user fills base_url_override directly
         if cfg.base_url_override.strip():
@@ -1090,6 +1203,8 @@ class AgentHarness:
                     instr_files.append(p.resolve().relative_to(ws_resolved_path).as_posix())
                 except Exception:
                     instr_files.append(p.name)
+        if cfg.strict_mode:  # another agent's plan, which the strict mode resumes, and the commands it verifies with
+            instr_files += [f for f in (DEFAULT_BRIDGE_STATE_FILE, DEFAULT_STANDARDS_FILE) if (ws_resolved_path / f).is_file()]
         trusted_norm = {
             str(Path(t).expanduser().resolve())
             for t in cfg.trusted_workspaces
@@ -1215,6 +1330,16 @@ class AgentHarness:
             ev.set()
             return True
         return cancelled > 0
+
+    def uploaded_image(self, img: dict[str, Any]) -> dict[str, str]:
+        """The record of an image uploaded with `POST /uploads`, from what the page sends back: only its file name counts
+        (a `path` or `url` of its own would read any file of this machine, or load a page of someone else's)."""
+        name = Path(str(img.get("path") or img.get("filename") or "")).name
+        path = self.uploads_dir / name
+        if not name or path.is_symlink() or not path.is_file():
+            raise ValueError("Imagen no encontrada: vuelve a adjuntarla.")
+        mime = mimetypes.guess_type(name)[0] or "image/png"
+        return {"filename": name, "path": str(path), "url": f"/api/agent/uploads/{name}", "mime": mime}
 
     @staticmethod
     def _load_image_b64(img: dict[str, Any]) -> Optional[tuple[str, str]]:
@@ -1768,21 +1893,23 @@ class AgentHarness:
         if not claimed:
             yield {"type": "error", "error": refusal}
             return
+        # From here «stop» (or deleting the chat) stops the turn, also while it is being prepared.
+        abort_ev = self._abort_events[session_id] = asyncio.Event()
         try:
-            async for ev in self._compact_before_turn(session_id, endpoint_info):
+            async for ev in self._compact_before_turn(session_id, endpoint_info, abort_ev):
                 yield ev
-        except BaseException:
-            self._release_turn(session_id)
-            raise
-        turn = self._run_turn(session_id, user_message, endpoint_info, workspace_override, images, permission_callback)
-        try:
-            async for ev in turn:
-                yield ev
-        finally:
+            turn = self._run_turn(
+                session_id, user_message, endpoint_info, workspace_override, images, permission_callback, abort_ev
+            )
             try:
-                await turn.aclose()  # closed early by the caller: the turn's own cleanup runs now
+                async for ev in turn:
+                    yield ev
             finally:
-                self._release_turn(session_id)
+                await turn.aclose()  # closed early by the caller: the turn's own cleanup runs now
+        finally:
+            if self._abort_events.get(session_id) is abort_ev:
+                self._abort_events.pop(session_id, None)
+            self._release_turn(session_id)
 
     async def _run_turn(
         self,
@@ -1792,8 +1919,12 @@ class AgentHarness:
         workspace_override: Optional[str],
         images: Optional[list[dict[str, str]]],
         permission_callback: Optional[Callable[[dict[str, Any]], Awaitable[tuple[PermissionDecision, str]]]],
+        abort_ev: asyncio.Event,
     ) -> AsyncIterator[dict[str, Any]]:
         session = self.sessions.get_session(session_id)
+        if session is None and abort_ev.is_set():  # deleted while it was being prepared
+            yield {"type": "error", "error": STOPPED_BY_USER}
+            return
         if session is None:
             raise ValueError(f"Sesión no encontrada: {session_id}")
 
@@ -1810,20 +1941,36 @@ class AgentHarness:
         cfg = self.get_config()
         ep = self.session_endpoint(ep, cfg, session)
         ep = self.with_session_model(ep, session)
-        refusal = await self.check_session_model(session_id, endpoint_info, session.chosen_model)
+        ws = self.turn_folder(session, cfg, workspace_override)
+        nda, reaches_nda, doubtful = await self._nda_reach(session, session_id, ws, cfg)
+        refusal = await self._nda_model_refusal(nda, ws, endpoint_info, session.chosen_model)
         if refusal:
             yield self._reject_turn(session, user_message, images, refusal)
             return
+        if nda:
+            private = await self.private_endpoint(ep)
+            if private is None:
+                yield self._reject_turn(session, user_message, images, ROUTER_WITHOUT_NDA_KEY)
+                return
+            ep = private
         if cfg.ck_confidential or session.confidential:
             await verify_remote_router(ep)  # an OmniLLm router on another machine: is this an NDA key?
         # Verified confidential: NDA material may go to this model (and to a `CK_CONFIDENTIAL` engine).
         verified = is_verified_confidential_session(cfg.ck_confidential, ep)
-        if session.confidential and not verified:
+        if verified:
+            session.confidential = True  # from the first turn: whatever its tools read counts, not only the engine's notes
+        elif session.confidential or cfg.ck_confidential:
             # Sticky: NDA material is in this history; switching providers must not send it to the cloud.
-            yield self._reject_turn(session, user_message, images, confidential_session_refusal(ep.provider_name))
+            refusal = confidential_session_refusal(ep.provider_name, holds=session.confidential)
+            yield self._reject_turn(session, user_message, images, refusal)
             return
+        # Sticky, and saved with the request, before anything is read: the next turn may reach other folders or projects,
+        # or none, but this history goes with it.
+        session.nda_history = session.nda_history or reaches_nda
+        session.nda_unchecked = doubtful
+        # Whatever the reason, a turn with NDA material asks before anything may leave.
+        asks = verified or bool(nda)
         ck_prefix = mcp_tool_prefix(cfg.ck_server_name or "context-kernel")
-        ws = (workspace_override or session.workspace or cfg.workspace_dir or self.default_workspace).strip()
         project = await self.session_project(session_id, ws)
         strict_on = self.strict_mode_for(session, Path(ws).expanduser(), cfg)
         # The mode the router injects with: «Estricto» adds the requirements and the technical profile.
@@ -1874,7 +2021,16 @@ class AgentHarness:
         # Light mode's `[confidencial]` lock: set by a Context Kernel result carrying the mark, for this turn only.
         light_lock: Optional[str] = None
 
+        def engine_withheld(name: str) -> bool:
+            """An NDA chat's text isn't searched in the normal engine, as OmniLLm's router doesn't (`sin-motor-local`)."""
+            if not nda or verified or not name.startswith(ck_prefix):
+                return False
+            target = self.mcp.resolve_tool_target(name)
+            return target is None or not self.mcp.server_is_confidential(target[0])
+
         async def call_mcp(name: str, args: dict[str, Any]) -> tuple[bool, str]:
+            if engine_withheld(name):  # also the strict mode's own calls
+                return False, ENGINE_WITHHELD
             # A server started as a confidential engine (`CK_CONFIDENTIAL` in its env) serves NDA projects: only a
             # verified confidential session may call it, whatever the engine's own client allowlist says.
             target = self.mcp.resolve_tool_target(name)
@@ -1939,7 +2095,10 @@ class AgentHarness:
                 turn_mode=turn_mode,
                 check_command=check_command,
                 before_verification=before_verification,
-                handoff=self.strict_handoff_for(session, ws_path),
+                # A handoff sets the phase, the scope and a user message: like AGENTS.md, only from a trusted folder.
+                handoff=bool(trust_info["trusted"]) and self.strict_handoff_for(session, ws_path),
+                # The profile's checks are commands of the repository: from a trusted folder, or wrapped by a product.
+                run_profile_checks=bool(trust_info["trusted"]) or check_command is not None,
             )
             # The context precedes the user's request, as reference material: the request stays last.
             at = len(session.messages) - 1
@@ -1956,8 +2115,6 @@ class AgentHarness:
             "workspace": str(ws_path),
         }
 
-        abort_ev = asyncio.Event()
-        self._abort_events[session_id] = abort_ev
         total_prompt = 0
         total_output = 0
         total_cached = 0
@@ -1973,7 +2130,7 @@ class AgentHarness:
             if isinstance(t, dict)
         }
         try:
-            async with httpx.AsyncClient(timeout=stream_timeout) as client:
+            async with httpx.AsyncClient(timeout=stream_timeout, trust_env=uses_env_proxy(ep)) as client:
                 for step in range(1, cfg.max_steps + 1):
                     if abort_ev.is_set():
                         yield {"type": "error", "error": "Ejecución detenida por el usuario."}
@@ -2039,7 +2196,12 @@ class AgentHarness:
                                 "max_tokens": cfg.max_tokens,
                             }
                             if cfg.reasoning_effort and cfg.reasoning_effort != "auto":
-                                payload["reasoning_effort"] = cfg.reasoning_effort
+                                effort = (
+                                    "none"
+                                    if cfg.reasoning_effort == "off" and ep.engine not in ("strata", "basalt")
+                                    else cfg.reasoning_effort
+                                )
+                                payload["reasoning_effort"] = effort
                             if step_tools:
                                 payload["tools"] = step_tools
                                 payload["tool_choice"] = "auto"
@@ -2049,6 +2211,9 @@ class AgentHarness:
                             async for ev in stream_iter:
                                 if ev.get("type") == "_step_complete":
                                     step_res = ev
+                                    if strict is not None and server_context and engine_withheld(strict.cfg.context_tool):
+                                        # The router had no engine for NDA text either: nothing to cite in the plan.
+                                        strict.server_context_missing(session_id, ENGINE_WITHHELD)
                                 elif ev.get("type") == "_server_context_notes":
                                     # The notes OmniLLm's router injected: citable in the strict plan.
                                     if strict is not None and server_context:
@@ -2152,7 +2317,10 @@ class AgentHarness:
                         ext_owner = self.extension_for(fn_name) if fn_name in offered_tools else None
                         if args_parse_error is None:
                             if strict is not None and fn_name in offered_tools and ext_owner is None:
-                                parsed_args, strict_denial = strict.prepare_call(session_id, fn_name, parsed_args, tc_id)
+                                # In a thread: the profile's patterns run in a process it waits for.
+                                parsed_args, strict_denial = await asyncio.to_thread(
+                                    strict.prepare_call, session_id, fn_name, parsed_args, tc_id
+                                )
                             elif strict is not None and ext_owner is not None:
                                 # Outside the gate, but not once the agent asked the person (`ask_user`).
                                 strict_denial = strict.extension_call_denial(session_id, fn_name, tc_id)
@@ -2183,6 +2351,11 @@ class AgentHarness:
                             screenshot_url = ""
                             ok = False
                             output = strict_denial
+                        elif engine_withheld(fn_name):  # before asking the person for something that won't run
+                            tool_images = []
+                            screenshot_url = ""
+                            ok = False
+                            output = ENGINE_WITHHELD
                         elif strict is not None and strict.is_phase_tool(fn_name):
                             tool_images = []
                             screenshot_url = ""
@@ -2234,13 +2407,37 @@ class AgentHarness:
                                 risk = "browser_interact"
                                 scope_key = f"browser:read_unopened:{browser_cur_origin}"
                                 summary = f"Navegador: primera lectura de página externa no abierta en esta sesión ({browser_cur_origin})"
+                            # An extra folder added while the turn runs counts from the next one, which checks if it is NDA.
+                            allowed_paths = [p for p in live_cfg.allowed_paths if p in cfg.allowed_paths]
+                            guarded = (
+                                guarded_access(Path(ws), fn_name, parsed_args, allowed_paths)
+                                if fn_name in CORE_TOOL_NAMES and fn_name != "bash"
+                                else ""
+                            )
+                            if guarded:  # asked every time, also a read in «Laxo», whatever was allowed before
+                                risk = "execute" if risk == "read" else risk
+                                scope_key, summary = GUARDED_SCOPE, f"{summary} ({guarded})"
+                            if asks and fn_name == "bash":
+                                scope_key = f"tool:bash:{str(parsed_args.get('command') or '').strip()}"
                             allowed = True
                             deny_reason = ""
-                            needs_perm = self.permissions.needs_confirmation(
+                            # A chat with NDA material: whatever may leave this machine (a site, an MCP server that isn't a
+                            # confidential engine) is asked every time. The approval of a site says nothing of the NDA
+                            # text that the next address or query carries.
+                            leaves = asks and live_cfg.permission_mode != "allow_all" and (
+                                (fn_name == "browser" and risk in ("browser_interact", "execute"))
+                                or (risk == "mcp" and not (mcp_target and self.mcp.server_is_confidential(mcp_target[0])))
+                            )
+                            needs_perm = leaves or self.permissions.needs_confirmation(
                                 live_cfg.permission_mode, session_id, risk, scope_key
                             )
-                            if needs_perm and live_cfg.permission_mode != "strict":
-                                if fn_name in ("bash", "write", "edit") and live_cfg.tool_approvals.get(fn_name) == "allow":
+                            if needs_perm and not leaves and live_cfg.permission_mode != "strict":
+                                if (
+                                    fn_name in ("bash", "write", "edit")
+                                    and not guarded
+                                    and not (asks and fn_name == "bash")
+                                    and live_cfg.tool_approvals.get(fn_name) == "allow"
+                                ):
                                     needs_perm = False
                                 elif risk == "mcp":
                                     server_scope = f"mcp:{mcp_target[0]}" if mcp_target is not None else ""
@@ -2277,7 +2474,8 @@ class AgentHarness:
                                         scope_key=scope_key,
                                         summary=summary,
                                     )
-                                    yield {"type": "permission_request", **req_info}
+                                    every_time = leaves or scope_key in NEVER_SESSION_ALLOW_SCOPES
+                                    yield {"type": "permission_request", **req_info, "every_time": every_time}
                                     yield {
                                         "type": "approval_required",
                                         "approval_id": req_info["request_id"],
@@ -2328,7 +2526,9 @@ class AgentHarness:
                                     ws_path,
                                     fn_name,
                                     parsed_args,
-                                    allowed_paths=live_cfg.allowed_paths,
+                                    allowed_paths=allowed_paths,
+                                    stopped=abort_ev.is_set,
+                                    leftovers=self._leftovers,
                                 )
                             elif fn_name == "skill":
                                 ok, output = await execute_skill_tool(
@@ -2366,6 +2566,7 @@ class AgentHarness:
                                     custom_binary=live_cfg.browser_executable,
                                     session_id=session_id,
                                     allow_private_network=live_cfg.browser_allow_private_network,
+                                    approved_origin=browser_cur_origin,
                                 )
                                 ok, output = bres.ok, bres.output
                                 screenshot_url = bres.screenshot_url
@@ -2473,7 +2674,7 @@ class AgentHarness:
                 "max_tokens": max_tokens,
                 "temperature": temperature,
             }
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, trust_env=uses_env_proxy(ep)) as client:
                 r = await client.post(url, json=payload, headers=headers)
                 r.raise_for_status()
                 data = r.json()
@@ -2500,7 +2701,7 @@ class AgentHarness:
                 else (f"{base}/chat/completions" if (base.endswith("/v1") or base.endswith("/openai") or base.endswith("/inference")) else f"{base}/v1/chat/completions")
             )
 
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, trust_env=uses_env_proxy(ep)) as client:
                 r = await client.post(url, json=payload, headers=headers)
                 r.raise_for_status()
                 data = r.json()
@@ -2545,15 +2746,17 @@ class AgentHarness:
             self._abort_events.pop(session_id, None)
             self._release_turn(session_id)
 
-    async def _compact_before_turn(self, session_id: str, endpoint_info: EndpointInfo) -> AsyncIterator[dict[str, Any]]:
+    async def _compact_before_turn(
+        self, session_id: str, endpoint_info: EndpointInfo, abort_ev: asyncio.Event
+    ) -> AsyncIterator[dict[str, Any]]:
         """Compact the held session before the turn adds its message, when an extension asks
         (`HarnessExtension.compact_before_turn`; the first that does gives the `before`). It says so to the person
         with the event a waiting turn sends (`compaction_wait`, with `COMPACTING_BEFORE_TURN`); a failure only goes to
-        the log and the turn goes on with the whole conversation."""
+        the log and the turn goes on with the whole conversation. «Stop» (*abort_ev*, the turn's) stops both."""
         session = self.sessions.get_session(session_id)
         if session is None or not session.messages:
             return
-        workspace = Path((session.workspace or self.get_config().workspace_dir or self.default_workspace).strip())
+        workspace = Path(self.turn_folder(session, self.get_config()))
         before = None
         for ext in self.extensions:
             before = ext.compact_before_turn(session, workspace.expanduser())
@@ -2562,15 +2765,10 @@ class AgentHarness:
         if before is None:
             return
         yield {"type": "compaction_wait", "message": COMPACTING_BEFORE_TURN}
-        abort_ev = asyncio.Event()
-        self._abort_events[session_id] = abort_ev
         try:
             await self._compact_held_session(session_id, endpoint_info, before, abort_ev)
         except Exception as exc:  # noqa: BLE001 - the turn goes on with the whole conversation
             log.warning("No se pudo resumir la conversación %s antes del turno: %s", session_id, exc)
-        finally:
-            if self._abort_events.get(session_id) is abort_ev:
-                self._abort_events.pop(session_id, None)
 
     @staticmethod
     async def _unless_aborted(work: Awaitable[Any], abort_ev: asyncio.Event) -> Any:
@@ -2607,15 +2805,22 @@ class AgentHarness:
         cfg = self.get_config()
         ep = self.session_endpoint(ep, cfg, session)
         ep = self.with_session_model(ep, session)
-        refusal = await self.check_session_model(session_id, endpoint_info, session.chosen_model)
+        folder = self.turn_folder(session, cfg)
+        nda = await self.turn_nda(session_id, folder, cfg)
+        refusal = await self._nda_model_refusal(nda, folder, endpoint_info, session.chosen_model)
         if refusal:
             raise RuntimeError(refusal)
+        if nda:
+            private = await self.private_endpoint(ep)
+            if private is None:
+                raise RuntimeError(ROUTER_WITHOUT_NDA_KEY)
+            ep = private
         ep = with_project_header(ep, await self.session_project(session_id, session.workspace or ""))
-        if session.confidential:
+        if session.confidential or cfg.ck_confidential:
             await verify_remote_router(ep)
-        if session.confidential and not is_verified_confidential_session(cfg.ck_confidential, ep):
-            # The transcript would go to a model that isn't a verified local one.
-            raise RuntimeError(confidential_session_refusal(ep.provider_name))
+            if not is_verified_confidential_session(cfg.ck_confidential, ep):
+                # The transcript would go to a model that isn't a verified local one.
+                raise RuntimeError(confidential_session_refusal(ep.provider_name))
 
         compact_prompt = self.prompts.get_prompt("compaction").content
         transcript_lines: list[str] = []
@@ -2626,7 +2831,7 @@ class AgentHarness:
                 content = content[:4000] + "\n... [truncado]"
             transcript_lines.append(f"[{role}]\n{content}")
         # Whole, after the conversation: they are the current facts, and a truncated fact would be a wrong one.
-        workspace = Path(session.workspace or cfg.workspace_dir or self.default_workspace).expanduser()
+        workspace = Path(self.turn_folder(session, cfg)).expanduser()
         facts = self.extension_compaction_facts(session, workspace)
         if facts:
             transcript_lines.append(f"{COMPACTION_FACTS_HEADER}\n{facts}")

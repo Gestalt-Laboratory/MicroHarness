@@ -16,6 +16,7 @@ import { api } from '../api'
 import { BrowserState } from '../types'
 
 interface BrowserPanelProps {
+  sessionId: string // the open chat: each one has its own pages and cookies
   browserState: BrowserState | null
   onStateChange: (next: BrowserState) => void
   onOpenOptions: () => void
@@ -23,6 +24,7 @@ interface BrowserPanelProps {
 }
 
 export const BrowserPanel: React.FC<BrowserPanelProps> = ({
+  sessionId,
   browserState,
   onStateChange,
   onOpenOptions,
@@ -46,7 +48,7 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({
     setBusy(true)
     setErrMsg('')
     try {
-      const res = await api.agentBrowserAction(payload)
+      const res = await api.agentBrowserAction(sessionId ? { ...payload, session_id: sessionId } : payload)
       if (res.state) {
         onStateChange(res.state)
       }
